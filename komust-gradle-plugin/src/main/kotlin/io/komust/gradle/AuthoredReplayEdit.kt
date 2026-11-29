@@ -30,5 +30,6 @@ internal fun readAuthoredReplayEdit(catalog: Path, id: String, gradleRoot: Path)
     }
     return ReplayEdit(
         root.relativize(source).joinToString("/"), edit.startOffset, edit.endOffset, edit.original, edit.replacement,
+        edit.id, edit.module, edit.declaration,
     )
 }

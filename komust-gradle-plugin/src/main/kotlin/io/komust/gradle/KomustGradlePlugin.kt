@@ -154,6 +154,8 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             target.tasks.register("mutationReplay", LiteralReplayTask::class.java) { task ->
                 task.group = GROUP
                 task.description = "Replays one authored Kotlin source edit with the consumer's Gradle Test tasks."
+                task.ownerModule.set(target.path)
+                task.rebuildTasks.set(target.provider { downstreamReplayCompilations(target) })
                 task.authoredCatalog.set(target.layout.buildDirectory.file("komust/authored-edits-main.json"))
                 task.rootDirectory.set(target.rootProject.layout.projectDirectory)
                 task.buildOutput.set(target.rootProject.layout.buildDirectory)

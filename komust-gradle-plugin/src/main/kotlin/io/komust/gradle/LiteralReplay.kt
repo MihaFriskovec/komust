@@ -21,6 +21,9 @@ internal data class ReplayEdit(
     val endOffset: Int,
     val original: String,
     val replacement: String,
+    val authoredId: String? = null,
+    val module: String,
+    val declaration: String? = null,
 ) {
     // An external witness must identify both the expression and this exact patch.
     fun witnessFingerprint(): String =
@@ -67,6 +70,7 @@ internal data class ReplayRun(
     val metadata: String,
     val log: Path,
     val observation: ReplayObservation,
+    val rebuilds: List<ReplayRebuild>,
 ) {
     fun requireHealthyBaseline() {
         val reason = when {
@@ -94,6 +98,7 @@ internal class LiteralReplay(
     private val offline: Boolean,
     private val buildOutputs: Set<Path> = setOf(projectRoot.resolve("build")),
     private val reachSite: String? = null,
+    private val rebuildTasks: List<String> = emptyList(),
 ) {
     fun replay(
         edit: ReplayEdit,
@@ -124,6 +129,9 @@ internal class LiteralReplay(
 
         val initScript = scratchRoot.resolve("capture.gradle")
         javaClass.getResourceAsStream("literal-replay.init.gradle")!!.use { Files.copy(it, initScript) }
+        val rebuildScript = if (rebuildTasks.isEmpty()) null else scratchRoot.resolve("rebuild.gradle").also { script ->
+            javaClass.getResourceAsStream("literal-rebuild.init.gradle")!!.use { Files.copy(it, script) }
+        }
         val listener = scratchRoot.resolve("replay-listener.jar")
         javaClass.getResourceAsStream("/replay-listener.jar")!!.use { Files.copy(it, listener) }
 
@@ -136,7 +144,7 @@ internal class LiteralReplay(
             if (stage == ReplayStage.LITERAL || stage == ReplayStage.CONFIRMATION) {
                 Files.writeString(project.resolve(snapshot.relativize(source)), replacement)
             }
-            runTests(stage, stageRoot, project, initScript, listener, edit.witnessFingerprint()) { run ->
+            runTests(stage, stageRoot, project, initScript, rebuildScript, listener, edit.witnessFingerprint()) { run ->
                 runs.add(run)
                 observe(run)
             }
@@ -161,6 +169,7 @@ internal class LiteralReplay(
         stageRoot: Path,
         project: Path,
         initScript: Path,
+        rebuildScript: Path?,
         listener: Path,
         witnessFingerprint: String,
         observe: (ReplayRun) -> Unit,
@@ -171,6 +180,9 @@ internal class LiteralReplay(
             add("./gradlew")
             addAll(listOf("--rerun-tasks", "--no-build-cache", "--no-configuration-cache", "--no-daemon", "--console=plain"))
             addAll(listOf("--continue", "--init-script", initScript.toString()))
+            if (rebuildScript != null) {
+                addAll(listOf("--init-script", rebuildScript.toString(), "-Dkomust.replay.rebuildTasks=${rebuildTasks.joinToString(",")}"))
+            }
             if (offline) add("--offline")
             add("-Dkomust.replay.testTasks=${testTasks.joinToString(",")}")
             add("-Dkomust.replay.capture=$stageRoot")
@@ -199,6 +211,7 @@ internal class LiteralReplay(
             }
         }
         val status = execution.getOrDefault(-1)
+        val rebuilds = readReplayRebuilds(stageRoot, rebuildTasks)
         testTasks.zip(captures).forEach { (taskPath, capture) ->
             val observation = readReplayObservation(capture, reachSite, witnessFingerprint)
             val tests = readReplayTests(capture.resolve("junit-xml"))
@@ -210,7 +223,7 @@ internal class LiteralReplay(
                 else -> status
             }
             observe(ReplayRun(stage, taskPath, project, taskExitCode, status, tests,
-                if (Files.isRegularFile(metadata)) Files.readString(metadata) else "", output, observation))
+                if (Files.isRegularFile(metadata)) Files.readString(metadata) else "", output, observation, rebuilds))
         }
         if (execution.exceptionOrNull()?.cause is InterruptedException) Thread.currentThread().interrupt()
         execution.getOrThrow()
