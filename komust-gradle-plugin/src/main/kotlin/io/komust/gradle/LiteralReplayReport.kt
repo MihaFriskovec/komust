@@ -23,9 +23,10 @@ internal data class ReplayVerdict(
     val cutoff: String? = null,
     val taskPath: String? = null,
     val eventId: String? = null,
+    val evidenceStage: ReplayStage? = null,
 )
 
-internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exception?): ReplayVerdict {
+internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exception?, route: ReplayRoute? = null): ReplayVerdict {
     if (stopped is ReplayBaselineException && runs.none { it.stage == ReplayStage.RESTORED }) {
         return ReplayVerdict(ReplayStatus.BASELINE_FAILED, stopped.message.orEmpty().substringBefore('\n'),
             cutoff = stopped.cutoff)
@@ -47,8 +48,7 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
             }
             ?.let { run to it }
     }
-    val literal = runs.filter { it.stage == ReplayStage.LITERAL }
-    val diagnostic = literal.firstNotNullOfOrNull { compilerDiagnostic(it, edit) }
+    val diagnostic = runs.filter { it.stage == ReplayStage.LITERAL }.firstNotNullOfOrNull { compilerDiagnostic(it, edit) }
     if (diagnostic != null) {
         return ReplayVerdict(ReplayStatus.INVALID, "The Kotlin compiler rejected the literal edit at ${edit.path}: $diagnostic")
     }
@@ -59,10 +59,14 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
             taskPath = rebuild.taskPath)
     }
 
-    val original = runs.filter { it.stage == ReplayStage.ORIGINAL }
-    val confirmation = runs.filter { it.stage == ReplayStage.CONFIRMATION }
-    val restored = runs.filter { it.stage == ReplayStage.RESTORED }
-    val mutationRuns = literal + confirmation + restored
+    val qualifiedIr = route?.activationId != null
+    val original = runs.filter { it.stage == if (qualifiedIr) ReplayStage.IR_INACTIVE else ReplayStage.ORIGINAL }
+    val active = runs.filter { it.stage == if (qualifiedIr) ReplayStage.IR_ACTIVE else ReplayStage.LITERAL }
+    val confirmation = runs.filter {
+        it.stage == if (qualifiedIr) ReplayStage.IR_ACTIVE_CONFIRMATION else ReplayStage.CONFIRMATION
+    }
+    val restored = runs.filter { it.stage == if (qualifiedIr) ReplayStage.IR_INACTIVE_CONFIRMATION else ReplayStage.RESTORED }
+    val mutationRuns = active + confirmation + restored
     val cutoff = stopped?.message?.substringBefore('\n')
         ?: mutationRuns.firstNotNullOfOrNull { it.cutoff }
         ?: mutationRuns.firstOrNull { !it.observation.complete }
@@ -80,7 +84,7 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
     val restoredEvents = restored.flatMap { it.triplets() }
         .groupBy({ (run, event) -> run.taskPath to event.id }, { (_, event) -> event })
     val restoredTraces = restored.associateBy { it.taskPath }
-    val killingEvent = literal.flatMap { it.triplets() }.firstOrNull { (run, event) ->
+    val killingEvent = active.flatMap { it.triplets() }.firstOrNull { (run, event) ->
         val key = run.taskPath to event.id
         val restoredOutcomes = restoredEvents[key].orEmpty()
         // An incomplete restored trace can lack this event. A contrary outcome still defeats attribution.
@@ -91,7 +95,7 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
     }
     if (killingEvent != null) {
         val (run, event) = killingEvent
-        return ReplayVerdict(ReplayStatus.KILLED, event.detail, cutoff, run.taskPath, event.id)
+        return ReplayVerdict(ReplayStatus.KILLED, event.detail, cutoff, run.taskPath, event.id, run.stage)
     }
 
     if (stopped is ReplayBaselineException) {
@@ -104,17 +108,26 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
     if (cutoff != null || !healthyOriginal || original.inventory() != restored.inventory()) {
         return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "The original and restored opportunities could not be verified.", cutoff)
     }
-    if (literal.any { it.observation.events.any { event -> event.outcome == "ABORTED" } }) {
-        return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "At least one eligible leaf or container aborted during the literal run.")
+    val evidenceStage = active.firstOrNull()?.stage
+    if (active.any { it.observation.events.any { event -> event.outcome == "ABORTED" } }) {
+        return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "At least one eligible leaf or container aborted during the edited run.",
+            evidenceStage = evidenceStage)
     }
-    if (!literal.matches(original)) {
-        return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Literal outcomes or opportunities differed without a reproducible attributed failure.")
+    if (!active.matches(original)) {
+        return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Edited outcomes or opportunities differed without a reproducible attributed failure.",
+            evidenceStage = evidenceStage)
     }
-    if (literal.all { it.observation.reach.visits == 0 }) {
-        return ReplayVerdict(ReplayStatus.UNCOVERED, "The qualified probe completed in every literal test JVM and observed zero visits.")
+    if (active.all { it.observation.reach.visits == 0 }) {
+        return ReplayVerdict(ReplayStatus.UNCOVERED, "The qualified probe completed in every edited test JVM and observed zero visits.",
+            evidenceStage = evidenceStage)
     }
-    if (confirmation.matches(original) && literal.provesReach() && confirmation.provesReach()) {
-        return ReplayVerdict(ReplayStatus.SURVIVED, "The exact edit was reached in both complete, independent literal executions.")
+    if (confirmation.matches(original) && active.provesReach() && confirmation.provesReach()) {
+        val reason = if (qualifiedIr) {
+            "The exact edit was reached in both complete IR activations, with matching independent literal executions."
+        } else {
+            "The exact edit was reached in both complete, independent literal executions."
+        }
+        return ReplayVerdict(ReplayStatus.SURVIVED, reason, evidenceStage = evidenceStage)
     }
     return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Exact expression reach or independent literal confirmation is unavailable.")
 }
@@ -208,6 +221,7 @@ internal fun writeReplayReport(
             put("cutoff", verdict.cutoff)
             put("taskPath", verdict.taskPath)
             put("eventId", verdict.eventId)
+            put("evidenceStage", verdict.evidenceStage?.name)
         })
         put("runs", buildJsonArray {
             runs.forEach { run -> add(buildJsonObject {

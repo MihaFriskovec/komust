@@ -183,7 +183,7 @@ abstract class LiteralReplayTask : DefaultTask() {
             try {
                 val route = initialRoute?.let { verifyIrReplay(it, runs, scratch) }
                 val hit = result.reuse
-                val verdict = hit?.verdict ?: replayVerdict(edit, runs, stopped)
+                val verdict = hit?.verdict ?: replayVerdict(edit, runs, stopped, route)
                 val evidence = writeReplayReport(report, edit, paths, inputs, runs, verdict, priority, timeout,
                     reuse = hit, cacheEnabled = reuse != null, inputProof = result.proof, route = route)
                 if (hit != null) {

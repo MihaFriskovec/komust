@@ -47,6 +47,7 @@ internal class ReplayVerdictReuse(private val directory: Path) {
                 reason = checkNotNull(cached["reason"]?.jsonPrimitive?.contentOrNull),
                 taskPath = cached["taskPath"]?.jsonPrimitive?.contentOrNull,
                 eventId = cached["eventId"]?.jsonPrimitive?.contentOrNull,
+                evidenceStage = cached["evidenceStage"]?.jsonPrimitive?.contentOrNull?.let(ReplayStage::valueOf),
             )
             if (!verdict.isReusable()) return@safely null
             ReusedReplayVerdict(verdict, checkNotNull(original["evidence"]).jsonObject, id, file)
@@ -70,6 +71,7 @@ internal class ReplayVerdictReuse(private val directory: Path) {
                     put("reason", verdict.reason)
                     put("taskPath", verdict.taskPath)
                     put("eventId", verdict.eventId)
+                    put("evidenceStage", verdict.evidenceStage?.name)
                 })
             }.toString()
             val id = replaySha256(document)

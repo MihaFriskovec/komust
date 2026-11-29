@@ -52,13 +52,14 @@ internal fun MutationTestTask.runVerifiedCampaign() {
         val runs = mutableListOf<ReplayRun>()
         var inputs: ReplayInputs? = null
         var stopped: Exception? = null
-        var route = qualifiedIrRoute(edit, Files.readString(root.resolve(edit.replayPath)), kotlinVersion.get(),
+        val source = Files.readString(root.resolve(edit.replayPath))
+        var route = qualifiedIrRoute(edit, source, kotlinVersion.get(),
             allowExperimentalElvis = site.operator == "elvis-default")
         val reuse = cache.takeIf { route.binding == null }
         var result = ReplayResult()
         try {
             result = LiteralReplay(root, scratch, tasks, verifiedOffline.get(), outputs,
-                reachSite = verifiedReachSite.orNull, rebuildTasks = verifiedRebuildTasks.get(),
+                reachSite = verifiedReachSite.orNull ?: qualifiedComparatorReachSite(edit, source), rebuildTasks = verifiedRebuildTasks.get(),
                 testTimeoutSeconds = timeout, priority = priority, verdictReuse = reuse,
                 irBinding = route.binding, projectProperties = verifiedProjectProperties.get(),
                 maxWorkers = verifiedMaxWorkers.orNull,
@@ -71,7 +72,7 @@ internal fun MutationTestTask.runVerifiedCampaign() {
             try {
                 route = verifyIrReplay(route, runs, scratch)
                 val backend = if (route.binding == null) "literal" else "ir"
-                val verdict = result.reuse?.verdict ?: replayVerdict(edit, runs, stopped)
+                val verdict = result.reuse?.verdict ?: replayVerdict(edit, runs, stopped, route)
                 val replayPath = "verified/$id/replay.json"
                 val replay = output.resolve(replayPath)
                 val evidence = writeReplayReport(replay, edit, tasks, inputs, runs, verdict, priority, timeout,

@@ -145,12 +145,14 @@ def verify_controls(project):
 
 
 def verify_finalizer_failure(project):
-    with (project / "app/build.gradle.kts").open("a") as build:
+    with (project / "build.gradle").open("a") as build:
         build.write("""
-val brokenReplayFinalizer by tasks.registering {
-    doLast { error("broken replay finalizer") }
+project(':app') {
+    def brokenReplayFinalizer = tasks.register('brokenReplayFinalizer') {
+        doLast { throw new GradleException('broken replay finalizer') }
+    }
+    tasks.named('test') { finalizedBy(brokenReplayFinalizer) }
 }
-tasks.named("test") { finalizedBy(brokenReplayFinalizer) }
 """)
     code, report = replay(project, "survivor")
     assert code != 0 and report["verdict"]["status"] == "BASELINE_FAILED", report

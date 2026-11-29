@@ -95,10 +95,7 @@ internal fun qualifiedIrRoute(
     }
 
     val file = edit.path.substringAfterLast('/').removeSuffix(".kt")
-    val isQualifiedComparator = ordinaryComparators[file] == sha256 &&
-        edit.original.count { it == '>' } == 1 && edit.original.count { it == '=' } == 1 &&
-        ">=" in edit.original && edit.original.replace(">=", ">") == edit.replacement
-    if (isQualifiedComparator) {
+    if (qualifiedComparatorReachSite(edit, source) != null) {
         return ReplayRoute(IrReplayBinding(edit.replayPath, edit.startOffset, edit.endOffset, "relational", "REL_GE_TO_GT",
             "fixture.${file}Kt", kotlinVersion, sha256), "Verified non-inline consumer comparator on Kotlin $kotlinVersion.")
     }
@@ -111,6 +108,15 @@ internal fun qualifiedIrRoute(
         else -> "No qualified IR evidence for this authored edit and build."
     }
     return ReplayRoute(null, reason)
+}
+
+internal fun qualifiedComparatorReachSite(edit: ReplayEdit, source: String): String? {
+    val file = edit.path.substringAfterLast('/').removeSuffix(".kt")
+    val isQualifiedEdit = ordinaryComparators[file] == sha256(source) &&
+        edit.original.count { it == '>' } == 1 && edit.original.count { it == '=' } == 1 &&
+        ">=" in edit.original && edit.original.replace(">=", ">") == edit.replacement
+    // The consumer's independent probe must also attest the edit digest in each test JVM.
+    return file.replaceFirstChar { it.lowercaseChar() }.takeIf { isQualifiedEdit }
 }
 
 private fun sha256(source: String): String =
@@ -138,7 +144,7 @@ internal fun verifyIrReplay(
                 "Unverified JVM binding" in it || "Unqualified Kotlin compiler" in it
         } else null
         if (rejection != null) return ReplayRoute(null, rejection.trim().removePrefix("> "))
-        if (actual.isEmpty() || actual.any { !it.observation.complete } ||
+        if (actual.isEmpty() || actual.any { !it.observation.complete || it.cutoff != null } ||
             actual.map(::signature) != expected.map(::signature)) {
             return ReplayRoute(null, "Four-program comparison differed or was incomplete for ${ir.label}.")
         }
@@ -155,10 +161,11 @@ internal fun verifyIrReplay(
 }
 
 private fun signature(run: ReplayRun): List<Any> = listOf(
-    run.taskPath, run.exitCode == 0,
+    run.taskPath, run.exitCode == 0, run.cutoff.orEmpty(),
     run.observation.events.filter(ReplayEvent::terminal)
         .groupingBy { listOf(it.kind, it.id, it.outcome, it.detail) }.eachCount(),
     run.tests.groupingBy { listOf(it.id, it.outcome, it.failure, it.output) }.eachCount(),
+    run.observation.reach.visits ?: -1,
     run.observation.reach.observations.groupBy(ReplayVisit::worker).values
         .groupingBy { worker -> worker.map { it.testId to it.detail } }.eachCount(),
 )
