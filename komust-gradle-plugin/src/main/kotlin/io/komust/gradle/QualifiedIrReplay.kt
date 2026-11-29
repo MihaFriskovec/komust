@@ -183,7 +183,8 @@ private fun verifiedIrCalls(
         val workerIds = run.observation.events.map(ReplayEvent::worker).toSet()
         for (worker in workerIds) {
             val owner = capture.resolve("ir-owner-$worker.txt")
-            if (!Files.isRegularFile(owner) || Files.readAllLines(owner).any { it != "$binaryClass\t${mapped[2]}" }) {
+            val observed = if (Files.isRegularFile(owner)) Files.readAllLines(owner) else emptyList()
+            if (observed.isEmpty() || observed.any { it != "$binaryClass\t${mapped[2]}" }) {
                 return null
             }
         }
