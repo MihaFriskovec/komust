@@ -64,6 +64,10 @@ public abstract class MutationTestTask : DefaultTask() {
     public abstract val tests: Property<String>
 
     @get:Input @get:Optional
+    @get:Option(option = "reuse-verified-verdict", description = "Reuse exact verdicts for a closed-input verified campaign")
+    public abstract val reuseVerifiedVerdict: Property<Boolean>
+
+    @get:Input @get:Optional
     @get:Option(option = "no-cache", description = "Bypass the cross-run mutant-result cache for this run")
     public abstract val noCache: Property<Boolean>
 

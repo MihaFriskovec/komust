@@ -22,6 +22,10 @@ abstract class LiteralReplayTask : DefaultTask() {
     @get:Internal abstract val offline: Property<Boolean>
     @get:Internal abstract val authoredCatalog: RegularFileProperty
     @get:Internal abstract val authoredEditId: Property<String>
+    @get:Internal abstract val reuseVerifiedVerdict: Property<Boolean>
+
+    @Option(option = "reuse-verified-verdict", description = "Reuse an exact verdict for a closed-input consumer build.")
+    fun enableVerdictReuse(value: Boolean) = reuseVerifiedVerdict.set(value)
 
     @Option(option = "edit", description = "Replay one identity from the mutationDiscover catalog.")
     fun selectAuthoredEdit(value: String) = authoredEditId.set(value)
@@ -88,17 +92,19 @@ abstract class LiteralReplayTask : DefaultTask() {
         val runs = mutableListOf<ReplayRun>()
         var inputs: ReplayInputs? = null
         var stopped: Exception? = null
+        var result = ReplayResult()
+        val reuse = if (reuseVerifiedVerdict.getOrElse(false)) ReplayVerdictReuse(output.resolve("komust/verdict-cache")) else null
         try {
             val pending = ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Replay has not completed its original stage.",
                 cutoff = "The original test tasks have not finished.")
             writeReplayReport(report, edit, paths, inputs, runs, pending)
             val runner = LiteralReplay(root, scratch, paths, offline.get(),
-                buildOutputs.get().map { File(it).canonicalFile.toPath() }.toSet() + setOf(output), reachSite.orNull)
-            runner.replay(edit, { replayInputs ->
+                buildOutputs.get().map { File(it).canonicalFile.toPath() }.toSet() + setOf(output), reachSite.orNull, reuse)
+            result = runner.replay(edit, { replayInputs ->
                 inputs = replayInputs
                 val start = replayInputs.source.take(edit.startOffset)
                 val end = replayInputs.source.take(edit.endOffset)
-                logger.lifecycle("komust: literal replay ${paths.joinToString()} with fresh tasks, build-cache and verdict reuse off")
+                logger.lifecycle("komust: literal replay ${paths.joinToString()} with fresh Gradle Test tasks on a verdict miss")
                 if (id != null) logger.lifecycle("komust: authored edit $id")
                 logger.lifecycle("komust: ${edit.path}:${location(start)}-${location(end)} [${edit.startOffset}, ${edit.endOffset})")
                 logger.lifecycle("komust: -${edit.original}\nkomust: +${edit.replacement}")
@@ -118,8 +124,16 @@ abstract class LiteralReplayTask : DefaultTask() {
         } finally {
             val interrupted = Thread.interrupted()
             try {
-                val verdict = replayVerdict(edit, runs, stopped)
-                writeReplayReport(report, edit, paths, inputs, runs, verdict)
+                val hit = result.reuse
+                val verdict = hit?.verdict ?: replayVerdict(edit, runs, stopped)
+                val evidence = writeReplayReport(report, edit, paths, inputs, runs, verdict, hit, reuse != null, result.proof)
+                if (hit != null) {
+                    logger.lifecycle("komust: per-edit verdict cache hit → ${hit.evidenceFile}")
+                } else {
+                    val complete = stopped == null && runs.isNotEmpty() && runs.all { it.observation.complete }
+                    reuse?.record(edit.witnessFingerprint(), result.proof, verdict, evidence, complete)
+                    logger.lifecycle("komust: fresh Gradle test executions=${runs.count { it.observation.events.isNotEmpty() }}")
+                }
                 logger.lifecycle("komust: ${verdict.status}: ${verdict.reason}")
                 logger.lifecycle("komust: replay report → $report")
             } finally {

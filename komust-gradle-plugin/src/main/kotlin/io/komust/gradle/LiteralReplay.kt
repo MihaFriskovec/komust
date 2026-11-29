@@ -87,6 +87,11 @@ internal class ReplayBaselineException(message: String) : GradleException(messag
 
 internal data class ReplayInputs(val source: String, val fingerprint: String, val wrapper: String)
 
+internal data class ReplayResult(
+    val proof: String? = null,
+    val reuse: ReusedReplayVerdict? = null,
+)
+
 internal class LiteralReplay(
     private val projectRoot: Path,
     private val scratchRoot: Path,
@@ -94,12 +99,13 @@ internal class LiteralReplay(
     private val offline: Boolean,
     private val buildOutputs: Set<Path> = setOf(projectRoot.resolve("build")),
     private val reachSite: String? = null,
+    private val verdictReuse: ReplayVerdictReuse? = null,
 ) {
     fun replay(
         edit: ReplayEdit,
         reportInputs: (ReplayInputs) -> Unit = {},
         observe: (ReplayRun) -> Unit = {},
-    ): List<ReplayRun> {
+    ): ReplayResult {
         val snapshot = scratchRoot.resolve("inputs")
         require(buildOutputs.all { it != projectRoot && it.startsWith(projectRoot) }) {
             "Literal replay requires Gradle build directories inside the consumer project."
@@ -120,23 +126,57 @@ internal class LiteralReplay(
         val replacement = edit.applyTo(original)
         val wrapperProperties = Properties()
         Files.newInputStream(snapshot.resolve("gradle/wrapper/gradle-wrapper.properties")).use(wrapperProperties::load)
-        reportInputs(ReplayInputs(original, fingerprint(snapshot), wrapperProperties.getProperty("distributionUrl")))
+        val snapshotFingerprint = fingerprint(snapshot)
+        reportInputs(ReplayInputs(original, snapshotFingerprint, wrapperProperties.getProperty("distributionUrl")))
 
         val initScript = scratchRoot.resolve("capture.gradle")
         javaClass.getResourceAsStream("literal-replay.init.gradle")!!.use { Files.copy(it, initScript) }
         val listener = scratchRoot.resolve("replay-listener.jar")
         javaClass.getResourceAsStream("/replay-listener.jar")!!.use { Files.copy(it, listener) }
 
-        val runs = mutableListOf<ReplayRun>()
-        for (stage in ReplayStage.entries) {
-            if (stage == ReplayStage.CONFIRMATION && !needsConfirmation(runs)) continue
+        val verdictInputs = verdictReuse?.let {
+            scratchRoot.resolve("verdict-inputs.gradle").also { script ->
+                javaClass.getResourceAsStream("replay-verdict-inputs.init.gradle")!!.use { Files.copy(it, script) }
+            }
+        }
+        val snapshotKey = replaySha256(listOf(
+            snapshotFingerprint, reachSite, offline, testTasks, fingerprint(initScript.parent, setOf(snapshot)),
+        ).joinToString("\u0000"))
+        val editKey = edit.witnessFingerprint()
+        fun prepareStage(stage: ReplayStage): Path {
             val stageRoot = scratchRoot.resolve(stage.label)
             val project = stageRoot.resolve("project")
             copyTree(snapshot, project)
             if (stage == ReplayStage.LITERAL || stage == ReplayStage.CONFIRMATION) {
                 Files.writeString(project.resolve(snapshot.relativize(source)), replacement)
             }
-            runTests(stage, stageRoot, project, initScript, listener, edit.witnessFingerprint()) { run ->
+            return project
+        }
+
+        if (verdictInputs != null && verdictReuse?.mayReuse(editKey, snapshotKey) == true) {
+            val verified = runCatching {
+                for (stage in listOf(ReplayStage.ORIGINAL, ReplayStage.LITERAL)) {
+                    val project = prepareStage(stage)
+                    runTests(stage, project.parent, project, initScript, listener, editKey, verdictInputs, true) {}
+                }
+                verdictReuse?.lookup(editKey, verdictInputProof(snapshotKey))
+            }
+            if (verified.exceptionOrNull()?.cause is InterruptedException || Thread.currentThread().isInterrupted) {
+                verified.getOrThrow()
+            }
+            for (stage in listOf(ReplayStage.ORIGINAL, ReplayStage.LITERAL)) {
+                if (!scratchRoot.resolve(stage.label).toFile().deleteRecursively()) {
+                    throw GradleException("Could not clear the isolated verdict input probe.")
+                }
+            }
+            verified.getOrNull()?.let { return ReplayResult(reuse = it) }
+        }
+
+        val runs = mutableListOf<ReplayRun>()
+        for (stage in ReplayStage.entries) {
+            if (stage == ReplayStage.CONFIRMATION && !needsConfirmation(runs)) continue
+            val project = prepareStage(stage)
+            runTests(stage, project.parent, project, initScript, listener, editKey, verdictInputs, false) { run ->
                 runs.add(run)
                 observe(run)
             }
@@ -147,7 +187,21 @@ internal class LiteralReplay(
                 baseline.forEach(ReplayRun::requireHealthyBaseline)
             }
         }
-        return runs
+        return ReplayResult(proof = verdictInputs?.let { verdictInputProof(snapshotKey) })
+    }
+
+    private fun verdictInputProof(snapshotKey: String): String? {
+        val fingerprints = mutableListOf<String>()
+        for (stage in listOf(ReplayStage.ORIGINAL, ReplayStage.LITERAL)) {
+            for (index in testTasks.indices) {
+                val file = scratchRoot.resolve("${stage.label}/task-$index/verdict-inputs")
+                if (!Files.isRegularFile(file)) return null
+                val digest = Files.readString(file).trim()
+                if (!digest.matches(Regex("[0-9a-f]{64}"))) return null
+                fingerprints.add(digest)
+            }
+        }
+        return "$snapshotKey:${replaySha256(fingerprints.joinToString("\n"))}"
     }
 
     private fun needsConfirmation(runs: List<ReplayRun>): Boolean =
@@ -163,6 +217,8 @@ internal class LiteralReplay(
         initScript: Path,
         listener: Path,
         witnessFingerprint: String,
+        verdictInputs: Path?,
+        inputProbe: Boolean,
         observe: (ReplayRun) -> Unit,
     ) {
         val captures = testTasks.indices.map { Files.createDirectory(stageRoot.resolve("task-$it")) }
@@ -171,6 +227,8 @@ internal class LiteralReplay(
             add("./gradlew")
             addAll(listOf("--rerun-tasks", "--no-build-cache", "--no-configuration-cache", "--no-daemon", "--console=plain"))
             addAll(listOf("--continue", "--init-script", initScript.toString()))
+            if (verdictInputs != null) addAll(listOf("--init-script", verdictInputs.toString()))
+            if (inputProbe) add("-Dkomust.replay.inputProbe=true")
             if (offline) add("--offline")
             add("-Dkomust.replay.testTasks=${testTasks.joinToString(",")}")
             add("-Dkomust.replay.capture=$stageRoot")
@@ -199,6 +257,11 @@ internal class LiteralReplay(
             }
         }
         val status = execution.getOrDefault(-1)
+        if (inputProbe) {
+            execution.getOrThrow()
+            if (status != 0) throw GradleException("Could not verify ${stage.label} test inputs (wrapper exit $status).")
+            return
+        }
         testTasks.zip(captures).forEach { (taskPath, capture) ->
             val observation = readReplayObservation(capture, reachSite, witnessFingerprint)
             val tests = readReplayTests(capture.resolve("junit-xml"))
@@ -255,11 +318,12 @@ private fun copyTree(
     })
 }
 
-private fun fingerprint(root: Path): String {
+private fun fingerprint(root: Path, excludes: Set<Path> = emptySet()): String {
     val digest = MessageDigest.getInstance("SHA-256")
     val hashFile = MessageDigest.getInstance("SHA-256")
     Files.walk(root).use { paths ->
-        paths.filter { Files.isRegularFile(it) }.sorted().forEach { path ->
+        paths.filter { path -> Files.isRegularFile(path) && excludes.none { path.startsWith(it) } }
+            .sorted().forEach { path ->
             digest.update(root.relativize(path).toString().toByteArray())
             digest.update(0)
             Files.newInputStream(path).use { stream ->

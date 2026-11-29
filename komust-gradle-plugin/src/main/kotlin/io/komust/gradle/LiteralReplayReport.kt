@@ -108,7 +108,10 @@ internal fun writeReplayReport(
     inputs: ReplayInputs?,
     runs: List<ReplayRun>,
     verdict: ReplayVerdict,
-) {
+    reuse: ReusedReplayVerdict? = null,
+    cacheEnabled: Boolean = false,
+    inputProof: String? = null,
+): kotlinx.serialization.json.JsonObject {
     val report = buildJsonObject {
         put("schemaVersion", 1)
         put("edit", buildJsonObject {
@@ -121,6 +124,18 @@ internal fun writeReplayReport(
         put("tasks", buildJsonArray { paths.forEach { add(it) } })
         put("inputsSha256", inputs?.fingerprint)
         put("wrapper", inputs?.wrapper)
+        put("provenance", buildJsonObject {
+            put("verdict", if (reuse == null) "FRESH" else "REUSED")
+            put("verdictCache", when {
+                reuse != null -> "HIT"
+                !cacheEnabled -> "DISABLED"
+                inputProof == null -> "UNVERIFIED"
+                else -> "MISS"
+            })
+            put("evidenceId", reuse?.evidenceId)
+            put("evidenceFile", reuse?.let { file.parent.relativize(it.evidenceFile).toString() })
+            put("freshTestTaskExecutions", runs.count { it.observation.events.isNotEmpty() })
+        })
         put("verdict", buildJsonObject {
             put("status", verdict.status.name)
             put("reason", verdict.reason)
@@ -173,4 +188,5 @@ internal fun writeReplayReport(
     } finally {
         Files.deleteIfExists(temporary)
     }
+    return report
 }
