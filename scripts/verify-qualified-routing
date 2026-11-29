@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="komust-verified-routing-") as scratch:
         )
         assert finding["backend"] == "literal" and finding["routingReason"], finding
         assert finding["verdict"]["status"] == "KILLED" and finding["verdict"]["taskPath"] == ":test", finding
-    
+
     gradle(project, "mutationTest", "--verified", "--files", "**/logic.kt")
     report = json.loads((project / "build/komust/verified-report.json").read_text())
     finding, = report["findings"]
