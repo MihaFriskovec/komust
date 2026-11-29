@@ -84,6 +84,9 @@ def invoke(project, *, cache):
         project, ":app:mutationTest", "--verified", "--files", str(SITE), "--reach-site", "cacheSite",
         "--reuse-verified-verdict" if cache else "--no-cache",
     )
+    # A verdict hit still executes the public task. Gradle task-level reuse is
+    # reported independently and cannot stand in for this check.
+    assert "> Task :app:mutationTest\n" in log, log
     artifacts = project.glob("**/build/komust/verified/*/replay.json")
     matching = []
     for file in artifacts:
