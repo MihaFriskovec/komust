@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import tempfile
 import time
-import zipfile
 from xml.etree import ElementTree
 
 
@@ -21,6 +20,9 @@ SPECIMENS = {
     'okio': {
         'pin': '4df5c8ceed5ff3a3491b71c44a3ae07560a11946',
         'source': 'Path.kt',
+        'originalSha256': '181c77e94be274d17be1318dc96dd52c9376172a7d2b19d80e5e0197d0c8a13b',
+        'literalSha256': '78649f032e89b3e9b1e1814106d76c8c74700001bac103df6964fcb0c71c15dd',
+        'witnessSha256': 'c44f290aabcc8e0852c49be95f076420f4d137164170e31ae3bc26057e81e989',
         'line': 253,
         'anchor': 'other.bytes == DOT',
         'before': '==',
@@ -35,6 +37,9 @@ SPECIMENS = {
     'spring': {
         'pin': 'df817364b2957f8bf0203f376d1333585e585e12',
         'source': 'WebTestClientExtensions.kt',
+        'originalSha256': '3b596c4ad6bc432afb92ab5ed359f1c65cca28cd67529d0c5376b42f6df700a0',
+        'literalSha256': '4cbb87aa7830bf74328e83cede3102b86fa0fbe940e2e481881090cf2ed23ded',
+        'witnessSha256': '7da75d6d38c0e672ce4533ffdb1d4db06c6a4e17aaee95b086b9a71b434505b9',
         'line': 79,
         'anchor': 'expectBodyList(object : ParameterizedTypeReference<E>() {})',
         'before': 'object : ParameterizedTypeReference<E>() {}',
@@ -50,6 +55,9 @@ SPECIMENS = {
     'coroutines': {
         'pin': '997d2f231fa0a857579f1c370e930a9c1dedd8e5',
         'source': 'Errors.kt',
+        'originalSha256': 'aab2ace1cc929a63b4c69720dc9fde59131553191d51d8b3150f6c26aa078b42',
+        'literalSha256': 'd13ccbd407b8c8c8a3c37aa0cdedd77bafc3e4aa367ae17a4ab42ab242b987ad',
+        'witnessSha256': '8358de775794fbf85a7a85bc1ae4150067990f4adf424853abb70af243918895',
         'line': 84,
         'anchor': 'unwrap(job.getCancellationException()) == unwrap(this)',
         'before': '==',
@@ -85,22 +93,30 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
 
 
-def source_inputs(bundle, name, specimen):
+def checked_source(path, expected):
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != expected:
+        raise ValueError(f'{path.name}: content differs from the archived input')
+    return content.decode('utf-8')
+
+
+def source_inputs(name, specimen):
     source = 'src/main/kotlin/' + specimen['source']
-    base = f'sources/{name}'
-    original = bundle.read(f'{base}/baseline/{source}').decode('utf-8')
-    literal = bundle.read(f'{base}/literal/{source}').decode('utf-8')
+    fixture = FIXTURE / 'inputs' / name
+    original = checked_source(fixture / specimen['source'], specimen['originalSha256'])
     anchor = specimen['anchor']
     before, after = specimen['before'], specimen['after']
     if original.count(anchor) != 1 or anchor.count(before) != 1:
         raise ValueError(f'{name}: expected one occurrence of the frozen edit')
     start = original.index(anchor) + anchor.index(before)
     end = start + len(before)
-    if original.count('\n', 0, start) + 1 != specimen['line'] or original[:start] + after + original[end:] != literal:
+    literal = original[:start] + after + original[end:]
+    if (original.count('\n', 0, start) + 1 != specimen['line']
+            or hashlib.sha256(literal.encode('utf-8')).hexdigest() != specimen['literalSha256']):
         raise ValueError(f'{name}: patch differs from the archived literal')
     offsets = [len(original[:point].encode('utf-16-le')) // 2 for point in (start, end)]
     edit = dict(path=source, startOffset=offsets[0], endOffset=offsets[1], original=before, replacement=after)
-    witness = bundle.read(f'{base}/test/Witness.kt').decode('utf-8')
+    witness = checked_source(fixture / 'Witness.kt', specimen['witnessSha256'])
     if witness.count('class Witness {') != 1:
         raise ValueError(f'{name}: the pinned witness class is missing')
     return edit, original, witness.replace('class Witness {', 'class Witness {' + BINDING.format(binary=specimen['class']))
@@ -240,7 +256,7 @@ def measure(args, name, specimen, edit, original, witness, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--archive', required=True, type=Path, help='preserved Experiment 7 version-evidence.zip')
+    parser.add_argument('--archive', type=Path, help='optionally validate the preserved Experiment 7 version-evidence.zip')
     parser.add_argument('--evidence', required=True, type=Path, help='new output directory')
     parser.add_argument('--project', choices=SPECIMENS, action='append', help='defaults to all three scoped projects')
     parser.add_argument('--kotlin', choices=['2.4.0', '2.4.21'], default='2.4.0')
@@ -251,28 +267,28 @@ def main():
     modes.add_argument('--plan', action='store_true', help='validate the archive and frozen inputs without running Gradle')
     modes.add_argument('--inventory-only', action='store_true', help='record compiler manifests without replaying tests')
     args = parser.parse_args()
-    digest = hashlib.sha256(args.archive.read_bytes()).hexdigest()
-    if digest != ARCHIVE_SHA256:
-        parser.error(f'unrecognized Experiment 7 evidence archive (SHA-256 {digest})')
+    if args.archive is not None:
+        digest = hashlib.sha256(args.archive.read_bytes()).hexdigest()
+        if digest != ARCHIVE_SHA256:
+            parser.error(f'unrecognized Experiment 7 evidence archive (SHA-256 {digest})')
     args.evidence = args.evidence.resolve()
     args.evidence.mkdir(parents=True)
     env = dict(os.environ, KOMUST_QUALIFICATION_KOTLIN=args.kotlin,
                KOMUST_REPLAY_TEST_MAVEN=str(args.maven_repo.resolve()))
     failed = False
-    with zipfile.ZipFile(args.archive) as bundle:
-        for name in dict.fromkeys(args.project or SPECIMENS):
-            specimen = SPECIMENS[name]
-            print(f'{name} on Kotlin {args.kotlin}', flush=True)
-            edit, original, witness = source_inputs(bundle, name, specimen)
-            if args.plan:
-                write_json(args.evidence / f'{name}.json', dict(specimen, edit=edit))
-                continue
-            try:
-                measure(args, name, specimen, edit, original, witness, env)
-            except (ValueError, OSError) as error:
-                print(f'{name}: {error}', flush=True)
-                write_json(args.evidence / name / 'incomplete.json', dict(reason=str(error)))
-                failed = True
+    for name in dict.fromkeys(args.project or SPECIMENS):
+        specimen = SPECIMENS[name]
+        print(f'{name} on Kotlin {args.kotlin}', flush=True)
+        edit, original, witness = source_inputs(name, specimen)
+        if args.plan:
+            write_json(args.evidence / f'{name}.json', dict(specimen, edit=edit))
+            continue
+        try:
+            measure(args, name, specimen, edit, original, witness, env)
+        except (ValueError, OSError) as error:
+            print(f'{name}: {error}', flush=True)
+            write_json(args.evidence / name / 'incomplete.json', dict(reason=str(error)))
+            failed = True
     return int(failed)
 
 
