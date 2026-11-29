@@ -153,6 +153,8 @@ def gradle(project, evidence, args, flags, env):
     run_env = dict(env, KOMUST_QUALIFICATION_OUTPUT=str(evidence))
     command = ['./gradlew', '--no-daemon', '--console=plain', '--max-workers=1',
                '--no-build-cache', '--no-configuration-cache', *flags, *args]
+    invocation = dict(command=command, directory=str(project), kotlinVersion=env['KOMUST_QUALIFICATION_KOTLIN'])
+    write_json(evidence / 'invocation.json', invocation)
     peak = 0
     rss_samples = 0
     started = time.monotonic()
@@ -164,7 +166,7 @@ def gradle(project, evidence, args, flags, env):
                     peak = max(peak, rss)
                     rss_samples += 1
                 time.sleep(0.1)
-    metrics = dict(command=command, directory=str(project), exitCode=process.returncode,
+    metrics = dict(invocation, exitCode=process.returncode,
                    seconds=round(time.monotonic() - started, 3), peakProcessTreeRssKiB=peak or None, rssSamples=rss_samples)
     write_json(evidence / 'run.json', metrics)
     return metrics
@@ -287,7 +289,10 @@ def main():
             measure(args, name, specimen, edit, original, witness, env)
         except (ValueError, OSError) as error:
             print(f'{name}: {error}', flush=True)
-            write_json(args.evidence / name / 'incomplete.json', dict(reason=str(error)))
+            try:
+                write_json(args.evidence / name / 'incomplete.json', dict(reason=str(error)))
+            except OSError as recording_error:
+                print(f'{name}: could not write the incomplete marker: {recording_error}', flush=True)
             failed = True
     return int(failed)
 

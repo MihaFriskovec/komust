@@ -48,9 +48,20 @@ In each stock version, the three original scoped suites were green and each lite
 
 ### Integrated build
 
-The first integrated sample used Komust `4862626fa9641d563ab4b8c94eacedde662ea98b`, Kotlin 2.4.0, Gradle 9.7.1 and test JDK 21.0.7. Spring replayed the same authored edit through four fresh `:test` executions. Original and restored passed. The literal and its independent confirmation both failed `nullableNestedList()` with the raw-list observation. Komust recorded `KILLED` and the literal routing reason, “The downstream inline copies have no qualified IR mapping.” The test loaded the Java 21 classfile (major 65) from the isolated stage's `build/classes/kotlin/main`. Gradle registered `build/classes/kotlin/test` and `build/classes/java/test` as test roots.
+The staged integrated Gradle plugin is from Komust `4862626fa9641d563ab4b8c94eacedde662ea98b` and was built on Kotlin 2.4.0. The scoped runs used Gradle 9.7.1 and test JDK 21.0.7. Each completed replay ran the ordinary `:test` task four times. Original and restored passed, and the independently compiled literal and confirmation failed the same pinned witness. Each executed test loaded its stated production JVM class from the stage's `build/classes/kotlin/main`. The tested Kotlin JVM target was 21 (classfile major 65). Gradle registered `build/classes/kotlin/test` and `build/classes/java/test` as test roots.
 
-This Spring replay took 104.711 s. The process-tree sampler returned no positive observation during the measured request, so its peak RSS is unavailable. The separate compiler inventory attempt stopped during `:compileKomustDiscoveryKotlin` at a Gradle cache-lock exception. That attempt supplies no complete manifest inventory. The fresh scope comparison currently has one confirmed ordinary kill and one observed fallback. The remaining scope rows and repeated cost conditions require fresh evidence.
+| Kotlin consumer | Scoped project | Evidence and routing | Clean s / peak RSS KiB |
+| --- | --- | --- | ---: |
+| 2.4.0 | Okio | `KILLED`, `relativeUnixDot()`. Literal fallback for downstream inline copies without a qualified IR mapping. | 114.948 / 1,376,448 |
+| 2.4.0 | Spring | `KILLED`, `nullableNestedList()`. Literal fallback for downstream inline copies without a qualified IR mapping. | 104.711 / unavailable |
+| 2.4.0 | kotlinx.coroutines | Incomplete. No tests executed before the volume ran out of space while writing the replay report. | — |
+| 2.4.21 | kotlinx.coroutines | Incomplete. The original passed. The literal and its independently compiled confirmation both failed `upstreamCancellation()` with the expected four-value trace. The disk filled during restoration and the final report could not be written. | — |
+
+The integrated product published faithful verified verdicts for two of the three scoped edits, both literal fallbacks. The third reproduced the historical ordinary original and literal results on Kotlin 2.4.21 before storage prevented a completed Komust finding. The stock scoped score was 0/3. The Kotlin 2.4.21 consumer run used the Gradle plugin binary built on 2.4.0. The compiler plugin binary-load probe, independently rebuilt 2.4.21 compiler plugin and complete per-version authored matrix are historical evidence.
+
+The Okio inventory emitted 314 stock mutation records. Its equality record `Path.kt:253:7:EQ_TO_NE#0` still records `okio.internal.PathKt` and the encompassing span [7575, 7593). The actual woven and loaded class was `okio.internal.-Path` and the authored operator was at [7587, 7589). The separate Spring inventory stopped during `:compileKomustDiscoveryKotlin` at a Gradle cache-lock exception. Its ordinary replay preserved the actual loaded class and XML. The coroutines replays stopped before mutation compilation inventory could begin.
+
+The fresh evidence archive `komust-issue-118-qualification-evidence.zip` contains raw Gradle logs, ordinary XML, available replay reports, test roots and compiler manifests. Its SHA-256 is `1350ac476ab8af9acae7e7ffa3487f8904dc355cf1ceb1c304721d3a4ce467e7`. The clean requests are one sample per completed project and compiler row. These workloads differ, so the timings describe each request separately. The first Spring request had no valid RSS sample. Fresh warm and changed-helper samples were deferred after the disk failures. The historical equivalent-outcome warm and helper measurements below cover the archived workloads. The harness can reproduce fresh repeats with `--repeat`.
 
 ## Historical scoped cost
 
