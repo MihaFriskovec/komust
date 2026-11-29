@@ -44,6 +44,14 @@ For this fixture, the observer makes `komust.replay.eventDirectory`, `komust.rep
 
 Run all eleven checked-in comparator cases with `./scripts/verify-consumer-replay`.
 
+## Prioritizing a test and setting a deadline
+
+Use `--prioritize-test :app:test=suite.SelectionTest.produce` to try a pinned test or a coverage hint first. Komust passes the pattern to the consumer’s Gradle `Test` task with `--tests`, so the task’s configured filters, tags and JVM settings still apply. The report records the focused run as `PRIORITY`. The declared tasks then run in full, in their configured order, to establish the verdict. The ordered fixture demonstrates why both runs matter. The producer reaches the changed expression and passes, then the full suite runs its verifier, which detects the changed result.
+
+`--test-timeout-seconds 3` sets a separate budget for each declared `Test` task, measured while that task is executing. Gradle setup and compilation before the task starts are outside the budget. Komust terminates the timed-out wrapper and its descendant JVMs, records captured events and the cutoff, and gives the next replay a fresh process. An independent, reproducible failure can remain `KILLED` when restoration is cut off. A run cut off before any assertion is confirmed records `INCONCLUSIVE` and its deadline. Increase the budget on a fresh replay to let a finite delayed assertion finish.
+
+Run `./scripts/verify-shortcut-replay` to replay both historical seeds over eight exact edits with the ordinary tasks, check the focused selection and ordered verifier, and compare the short deadline with a fresh run that reaches the delayed assertion.
+
 ## Public inline declarations
 
 In a multi-project build, replay includes the owning project's ordinary Kotlin JVM main compilation and the main compilations of downstream Kotlin JVM projects connected by declared project compile dependencies. Each runs against the isolated stage inputs. The report records their paths and outcomes. If a required project cannot rebuild, the comparison reports the affected module and reason. The report keeps one edit at its authored source span and associates the observed test output with that edit.
