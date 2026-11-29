@@ -95,7 +95,10 @@ def verify(project, sites):
                 assert any(e["outcome"] == "PASSED" and "body()" in e["id"]
                            for e in literal[0]["events"]), literal[0]
             if site == "dynamic":
-                children = [e for e in literal[0]["events"] if "[dynamic-test:" in e["id"]]
+                children = [
+                    e for e in literal[0]["events"]
+                    if "[dynamic-test:" in e["id"] and e["outcome"] != "STARTED"
+                ]
                 assert {e["outcome"] for e in children} == {"PASSED", "FAILED"}, children
         if site == "aborting":
             assert any(e["outcome"] == "ABORTED" and "abortAtBoundary" in e["id"]
