@@ -336,13 +336,15 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         val discovery = kotlinCompilation.name == DISCOVERY_COMPILATION_NAME
         if (kotlinCompilation.name == SourceSet.MAIN_SOURCE_SET_NAME && replaysIrIn(project)) {
             return project.provider {
-                listOf(
-                    SubpluginOption("manifest", System.getProperty("komust.replay.irManifest")),
-                    SubpluginOption("projectDir", project.rootDir.absolutePath),
-                    SubpluginOption("disabledOperators", "arithmetic,relational,equality,boolean-logic,boolean-inversion," +
-                        "constant-boundary,boolean-return,nullable-return,increment,empty-return,void-call"),
-                    SubpluginOption("enabledOperators", System.getProperty("komust.replay.irOperator")),
-                )
+                buildList {
+                    add(SubpluginOption("manifest", System.getProperty("komust.replay.irManifest")))
+                    add(SubpluginOption("projectDir", project.rootDir.absolutePath))
+                    // Kotlin's build-tools API splits the serialized options at commas.
+                    listOf("arithmetic", "relational", "equality", "boolean-logic", "boolean-inversion",
+                        "constant-boundary", "boolean-return", "nullable-return", "increment", "empty-return", "void-call")
+                        .forEach { add(SubpluginOption("disabledOperators", it)) }
+                    add(SubpluginOption("enabledOperators", System.getProperty("komust.replay.irOperator")))
+                }
             }
         }
         val scopeBase = if (discovery) "discovery-scope" else "scope"
