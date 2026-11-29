@@ -55,11 +55,18 @@ with tempfile.TemporaryDirectory(prefix="komust-verified-routing-") as scratch:
     finding, = report["findings"]
     assert finding["backend"] == "ir" and "Exact span" in finding["routingReason"], finding
     assert finding["verdict"]["status"] == "KILLED", finding
+    assert finding["verdict"]["evidenceStage"] == "IR_ACTIVE", finding
     evidence = json.loads((project / "build/komust" / finding["evidence"]).read_text())
     assert {run["stage"] for run in evidence["runs"]} == {
         "ORIGINAL", "LITERAL", "CONFIRMATION", "RESTORED",
         "IR_INACTIVE", "IR_ACTIVE", "IR_INACTIVE_CONFIRMATION", "IR_ACTIVE_CONFIRMATION",
     }, evidence
+
+    active = next(run for run in evidence["runs"] if run["stage"] == "IR_ACTIVE")
+    assert any(
+        event["id"] == finding["verdict"]["eventId"] and event["outcome"] == "FAILED"
+        for event in active["events"]
+    ), evidence
 
     if "--duplicate-control" in sys.argv:
         source = project / "src/main/kotlin/bench/logic.kt"

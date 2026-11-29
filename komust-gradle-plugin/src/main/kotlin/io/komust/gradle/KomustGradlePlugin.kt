@@ -208,15 +208,6 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             }
         }
 
-        if (replaysIrIn(project)) {
-            mainCompilation.compileTaskProvider.configure { compile ->
-                (compile as KotlinCompile).apply {
-                    libraries.from(project.configurations.getByName("komustRuntimeGuardClasspath"))
-                    incremental = false
-                }
-            }
-        }
-
         val mutation = kotlinTarget.compilations.create(MUTATION_COMPILATION_NAME)
         mutation.defaultSourceSet.kotlin.setSrcDirs(mainCompilation.defaultSourceSet.kotlin.srcDirs)
 
@@ -227,7 +218,14 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 libraries.from(mainCompilation.compileDependencyFiles)
                 libraries.from(project.configurations.getByName("komustRuntimeGuardClasspath"))
                 destinationDirectory.set(classesDir)
-                dependsOn(resolveScope)
+                if (replaysIrIn(project)) {
+                    source(mainCompilation.defaultSourceSet.kotlin)
+                    source(mainCompilation.compileTaskProvider.map { (it as KotlinCompile).javaSources })
+                    useCompilerOptionsFrom(mainCompilation, preserveModuleName = true)
+                    incremental = false
+                } else {
+                    dependsOn(resolveScope)
+                }
             }
         }
 
@@ -270,9 +268,15 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.dependsOn(discovery.compileTaskProvider)
             task.sources.from(main.defaultSourceSet.kotlin)
         }
+        val verifiedReport = project.layout.buildDirectory.file("komust/verified-report.json")
+        val prepareVerifiedReport = project.tasks.register("komustPrepareVerifiedReport") { task ->
+            task.doLast {
+                initializeVerifiedCampaignReport(verifiedReport.get().asFile.toPath())
+            }
+        }
         mutationTest.configure { task ->
             task.dependsOn(project.provider {
-                if (task.verified.get()) listOf(discovery.compileTaskProvider) else emptyList()
+                if (task.verified.get()) listOf(prepareVerifiedReport, discovery.compileTaskProvider) else emptyList()
             })
         }
         discover.configure { discoverTask ->
@@ -290,6 +294,7 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             scope.since.set(discover.flatMap { it.since })
             scope.files.set(discover.flatMap { it.files })
             scope.scopeDocument.set(discover.flatMap { it.scopeDocument })
+            scope.mustRunAfter(prepareVerifiedReport)
             scope.outputs.upToDateWhen { false }
         }
         discovery.compileTaskProvider.configure { compile ->
@@ -306,17 +311,24 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 // recompile changed sources and leave other classes untouched.
                 incremental = false
 
-                val mainOptions = main.compileTaskProvider.map { (it as KotlinCompile).compilerOptions }
-                compilerOptions.apply {
-                    apiVersion.set(mainOptions.flatMap { it.apiVersion })
-                    languageVersion.set(mainOptions.flatMap { it.languageVersion })
-                    jvmTarget.set(mainOptions.flatMap { it.jvmTarget })
-                    jvmDefault.set(mainOptions.flatMap { it.jvmDefault })
-                    optIn.set(mainOptions.flatMap { it.optIn })
-                    freeCompilerArgs.set(mainOptions.flatMap { it.freeCompilerArgs })
-                    progressiveMode.set(mainOptions.flatMap { it.progressiveMode })
-                }
+                useCompilerOptionsFrom(main)
             }
+        }
+    }
+
+    private fun KotlinCompile.useCompilerOptionsFrom(main: KotlinCompilation<*>, preserveModuleName: Boolean = false) {
+        val mainOptions = main.compileTaskProvider.map { (it as KotlinCompile).compilerOptions }
+        compilerOptions.apply {
+            apiVersion.set(mainOptions.flatMap { it.apiVersion })
+            languageVersion.set(mainOptions.flatMap { it.languageVersion })
+            jvmTarget.set(mainOptions.flatMap { it.jvmTarget })
+            jvmDefault.set(mainOptions.flatMap { it.jvmDefault })
+            optIn.set(mainOptions.flatMap { it.optIn })
+            freeCompilerArgs.set(mainOptions.flatMap { it.freeCompilerArgs })
+            progressiveMode.set(mainOptions.flatMap { it.progressiveMode })
+            javaParameters.set(mainOptions.flatMap { it.javaParameters })
+            noJdk.set(mainOptions.flatMap { it.noJdk })
+            if (preserveModuleName) moduleName.set(mainOptions.flatMap { it.moduleName })
         }
     }
 
@@ -328,13 +340,12 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         SubpluginArtifact(pluginGroup, "komust-compiler-plugin", pluginVersion)
 
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
-        kotlinCompilation.name in setOf(MUTATION_COMPILATION_NAME, DISCOVERY_COMPILATION_NAME) ||
-            (kotlinCompilation.name == SourceSet.MAIN_SOURCE_SET_NAME && replaysIrIn(kotlinCompilation.project))
+        kotlinCompilation.name in setOf(MUTATION_COMPILATION_NAME, DISCOVERY_COMPILATION_NAME)
 
     override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.project
         val discovery = kotlinCompilation.name == DISCOVERY_COMPILATION_NAME
-        if (kotlinCompilation.name == SourceSet.MAIN_SOURCE_SET_NAME && replaysIrIn(project)) {
+        if (kotlinCompilation.name == MUTATION_COMPILATION_NAME && replaysIrIn(project)) {
             return project.provider {
                 buildList {
                     add(SubpluginOption("manifest", System.getProperty("komust.replay.irManifest")))

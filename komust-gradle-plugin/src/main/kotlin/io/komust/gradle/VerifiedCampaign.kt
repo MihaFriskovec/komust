@@ -18,8 +18,13 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 private val testPath = Regex("(:[A-Za-z0-9_][A-Za-z0-9_.-]*)+")
 
 internal fun MutationTestTask.runVerifiedCampaign() {
+    val output = outputDirectory.get().asFile.toPath()
+    val report = output.resolve("verified-report.json")
     if (!verifiedRoot.isPresent || !verifiedStandalone.get()) {
-        throw GradleException("Verified mutation testing requires a standalone Kotlin/JVM Gradle build.")
+        val reason = "Verified mutation testing requires a standalone Kotlin/JVM Gradle build."
+        writeCampaignReport(report, verifiedTestTasks.get(), emptyList(), complete = false,
+            reason = reason, status = ReplayStatus.UNSUPPORTED)
+        throw GradleException(reason)
     }
     if (tests.isPresent) throw GradleException("Verified mutation testing uses the full configured Test tasks.")
     val tasks = verifiedTestTasks.get().ifEmpty { listOf(verifiedOwner.get().removeSuffix(":") + ":test") }
@@ -34,11 +39,9 @@ internal fun MutationTestTask.runVerifiedCampaign() {
         priority == null && timeout == null
     val root = verifiedRoot.get().asFile.canonicalFile.toPath()
     val outputs = verifiedBuildOutputs.get().map { Path.of(it).toFile().canonicalFile.toPath() }.toSet()
-    val output = outputDirectory.get().asFile.toPath()
     val cache = if (reuseEnabled) ReplayVerdictReuse(output.resolve("verdict-cache")) else null
     val catalog = verifiedCatalog.get().asFile.toPath()
     val findings = mutableListOf<JsonObject>()
-    val report = output.resolve("verified-report.json")
     val authored = if (Files.isRegularFile(catalog)) AuthoredCatalog.read(catalog).edits else emptyList()
     if (verifiedReachSite.isPresent && authored.size != 1) {
         throw GradleException("--reach-site requires a scope containing exactly one authored edit.")
@@ -105,10 +108,24 @@ internal fun MutationTestTask.runVerifiedCampaign() {
     logger.lifecycle("komust: verified mutation report → $report")
 }
 
-private fun writeCampaignReport(file: Path, tasks: List<String>, findings: List<JsonObject>, complete: Boolean) {
+internal fun initializeVerifiedCampaignReport(file: Path) {
+    writeCampaignReport(file, emptyList(), emptyList(), complete = false,
+        reason = "Authored edit discovery has not completed.")
+}
+
+private fun writeCampaignReport(
+    file: Path,
+    tasks: List<String>,
+    findings: List<JsonObject>,
+    complete: Boolean,
+    reason: String? = null,
+    status: ReplayStatus? = null,
+) {
     val report = buildJsonObject {
         put("schemaVersion", 1)
         put("complete", complete)
+        if (reason != null) put("reason", reason)
+        if (status != null) put("status", status.name)
         put("tasks", buildJsonArray { tasks.forEach { add(it) } })
         put("findings", buildJsonArray { findings.forEach { add(it) } })
     }

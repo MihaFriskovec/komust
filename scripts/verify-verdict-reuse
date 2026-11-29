@@ -68,6 +68,7 @@ def prepare(project):
     # reports the same patch with the full comparator expression as its span.
     trace = project / "signal/src/main/java/lab/Trace.java"
     trace.write_text(trace.read_text().replace(TOKEN_PROBE, AUTHORED_PROBE))
+    (project / "fixture-input.sh").write_text("#!/bin/sh\nexit 0\n")
     (project / TESTS / "Helper.java").write_text(
         "package suite;\npublic class Helper { public static int input() { return Values.input(); } }\n",
     )
@@ -153,6 +154,11 @@ def verify(warm, control):
         cold = pair(workers, warm, control, ("SURVIVED",))
         pair(workers, warm, control, ("SURVIVED",), hit_origin=cold)
         print("Unchanged weak suite: survived, verified cache hit, zero fresh test tasks", flush=True)
+
+        for project in projects:
+            (project / "fixture-input.sh").chmod(0o755)
+        pair(workers, warm, control, ("SURVIVED",))
+        print("Snapshot file permissions changed: bypassed the previous verdict", flush=True)
 
         for project in projects:
             (project / TESTS / "AddedTest.java").write_text(ADDED)

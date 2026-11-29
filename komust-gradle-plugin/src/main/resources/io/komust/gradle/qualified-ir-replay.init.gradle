@@ -22,21 +22,31 @@ def containsGuard = { byte[] bytes, String id ->
 gradle.projectsEvaluated {
     def root = gradle.rootProject
     def owner = root.findProject(ownerPath)
-    def compilation = owner?.tasks?.findByName('compileKotlin')
-    if (compilation == null) {
-        throw new GradleException("No ordinary Kotlin/JVM main compilation found for ${ownerPath}.")
+    def ordinaryCompilation = owner?.tasks?.findByName('compileKotlin')
+    def compilation = owner?.tasks?.findByName('compileKomustKotlin')
+    if (ordinaryCompilation == null || compilation == null) {
+        throw new GradleException("No dedicated IR and ordinary Kotlin/JVM compilation pair found for ${ownerPath}.")
     }
     def rawGuard = owner.configurations.getByName('komustRuntimeGuardClasspath')
     System.getProperty('komust.replay.testTasks').split(',').eachWithIndex { path, index ->
         def test = root.tasks.findByPath(path)
         if (!(test instanceof Test)) return
-        test.dependsOn(compilation)
-        test.classpath += owner.files(owner.provider {
+        def ordinaryClasspath = test.classpath
+        test.dependsOn(compilation, ordinaryClasspath)
+        test.classpath = test.project.files(owner.provider {
+            def ordinaryClasses = ordinaryCompilation.destinationDirectory.get().asFile.canonicalFile
+            def instrumentedClasses = compilation.destinationDirectory.get().asFile.canonicalFile
+            def entries = ordinaryClasspath.files
+            if (!entries.any { it.canonicalFile == ordinaryClasses }) {
+                throw new GradleException("Unverified JVM binding: ${path} does not use the ordinary Kotlin classes directory.")
+            }
+            entries.collect { it.canonicalFile == ordinaryClasses ? instrumentedClasses : it }
+        }, owner.provider {
             rawGuard.files.findAll { it.name.startsWith('komust-compiler-plugin-') && it.name.endsWith('.jar') }
         })
         test.doFirst {
             if (!manifest.file) {
-                throw new GradleException('The ordinary Kotlin compilation did not produce an IR manifest.')
+                throw new GradleException('The dedicated Kotlin compilation did not produce an IR manifest.')
             }
             def inventory = new JsonSlurper().parse(manifest)
             def version = System.getProperty('komust.replay.irKotlinVersion')
@@ -62,7 +72,7 @@ gradle.projectsEvaluated {
             def resource = expectedClass.replace('.', '/') + '.class'
             def classFile = new File(classes, resource).canonicalFile
             if (!classFile.file || !containsGuard(classFile.bytes, mutant.id)) {
-                throw new GradleException("IR JVM class ${expectedClass} is missing from the ordinary compilation.")
+                throw new GradleException("IR JVM class ${expectedClass} is missing from the dedicated IR compilation.")
             }
             def shadows = test.classpath.files.any { candidate ->
                 def entry = candidate.canonicalFile
