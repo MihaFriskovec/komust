@@ -51,6 +51,7 @@ def gradle(project, *arguments):
 
 def prepare(project):
     shutil.copytree(FIXTURE, project)
+    subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
     shutil.copy2(ROOT / "gradlew", project)
     shutil.copytree(ROOT / "gradle/wrapper", project / "gradle/wrapper")
     if os.getenv("JAVA_HOME"):

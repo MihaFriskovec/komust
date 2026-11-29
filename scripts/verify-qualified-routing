@@ -27,7 +27,18 @@ with tempfile.TemporaryDirectory(prefix="komust-verified-routing-") as scratch:
     shutil.copytree(FIXTURE, project, dirs_exist_ok=True, ignore=shutil.ignore_patterns("build", ".gradle", ".kotlin"))
     shutil.copy2(ROOT / "gradlew", project)
     shutil.copytree(ROOT / "gradle/wrapper", project / "gradle/wrapper")
-    (project / "gradle.properties").write_text(f"komustTestMavenRepo={MAVEN.absolute()}\n")
+    (project / "gradle.properties").write_text(
+        f"komustTestMavenRepo={MAVEN.absolute()}\nkotlin.compiler.execution.strategy=in-process\n"
+    )
+    if "--ir-only" in sys.argv:
+        matrix = project / "frozen.json"
+        matrix.write_text(json.dumps([
+            record for record in json.loads(matrix.read_text()) if record["key"] == "logic"
+        ]))
+        for source in (project / "src/main/kotlin/bench").glob("*.kt"):
+            if source.name != "logic.kt":
+                source.unlink()
+        (project / "src/test/kotlin/probe/IdentityTest.kt").unlink()
     subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
     if "--ir-only" not in sys.argv:
         gradle(project, "mutationTest", "--verified", "--files", "**/arithmetic.kt")
