@@ -148,6 +148,16 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 "$pluginGroup:komust-compiler-plugin:$komustVersion",
             )
             wireMutationCompilation(target)
+            target.tasks.register("mutationReplay", LiteralReplayTask::class.java) { task ->
+                task.group = GROUP
+                task.description = "Replays one explicit Kotlin source edit with the consumer's Gradle Test task."
+                task.rootDirectory.set(target.rootProject.layout.projectDirectory)
+                task.buildOutput.set(target.rootProject.layout.buildDirectory)
+                task.standalone.set(target.provider {
+                    target == target.rootProject && target.subprojects.isEmpty() && target.gradle.includedBuilds.isEmpty()
+                })
+                task.offline.set(target.gradle.startParameter.isOffline)
+            }
         }
     }
 
