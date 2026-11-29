@@ -44,6 +44,14 @@ For this fixture, the observer makes `komust.replay.eventDirectory`, `komust.rep
 
 Run all eleven checked-in comparator cases with `./scripts/verify-consumer-replay`.
 
+## Prioritizing a test and setting a deadline
+
+Use `--prioritize-test :app:test=suite.SelectionTest.produce` to try a pinned test or a coverage hint first. Komust passes the pattern to the consumer’s Gradle `Test` task with `--tests`, so the task’s configured filters, tags and JVM settings still apply. The report records the focused run as `PRIORITY`. The declared tasks then run in full, in their configured order, to establish the verdict. The ordered fixture demonstrates why both runs matter. The producer reaches the changed expression and passes, then the full suite runs its verifier, which detects the changed result.
+
+`--test-timeout-seconds 3` sets a separate budget for each declared `Test` task, measured while that task is executing. Gradle setup and compilation before the task starts are outside the budget. Komust terminates the timed-out wrapper and its descendant JVMs, records captured events and the cutoff, and gives the next replay a fresh process. An independent, reproducible failure can remain `KILLED` when restoration is cut off. A run cut off before any assertion is confirmed records `INCONCLUSIVE` and its deadline. Increase the budget on a fresh replay to let a finite delayed assertion finish.
+
+Run `./scripts/verify-shortcut-replay` to replay both historical seeds over eight exact edits with the ordinary tasks, check the focused selection and ordered verifier, and compare the short deadline with a fresh run that reaches the delayed assertion.
+
 ## Public inline declarations
 
 In a multi-project build, replay includes the owning project's ordinary Kotlin JVM main compilation and the main compilations of downstream Kotlin JVM projects connected by declared project compile dependencies. Each runs against the isolated stage inputs. The report records their paths and outcomes. If a required project cannot rebuild, the comparison reports the affected module and reason. The report keeps one edit at its authored source span and associates the observed test output with that edit.
@@ -60,3 +68,11 @@ Run `./scripts/verify-inline-replay` for the three-module public inline example.
 | Active IR control | Passes with `3` | Fails with expected `14`, actual `3` | Returns `1` after right only |
 
 The weak assertion reaches the expression and misses the edit. The active IR control and the literal both fail the strong assertion, but the zero-divisor witness leaves this IR substitution unsupported. The zero-divisor witness runs through its own Gradle Test task and does not participate in the strong or weak test verdict.
+
+## Reusing a verified verdict
+
+Pass `--reuse-verified-verdict` only for a closed-input build whose test results depend on the copied project, the declared Gradle Test tasks and their resolved inputs. Tests that depend on the wall clock, uncontrolled randomness, live services, or undeclared files need fresh execution. Use `mutationTest --verified --no-cache` for a fresh control.
+
+Komust checks the exact edit, the project snapshot and the configured test inventory. It resolves the original and patched builds, then hashes their declared Test inputs, effective test configuration, runtime classpaths, resources and toolchains. A changed input or a fingerprint Komust cannot verify falls through to the fresh full suite. An incomplete observation, including a cutoff after a confirmed kill, produces no reusable verdict.
+
+A report's `provenance.verdictCache` records `DISABLED`, `UNVERIFIED`, `MISS` or `HIT`. A hit has no fresh test task executions and links to the immutable evidence that established the verdict. Gradle's task-level up-to-date status appears in Gradle's output. To compare both cache modes against experiment 6, run `scripts/verify-verdict-reuse --offline` with JDK 21.

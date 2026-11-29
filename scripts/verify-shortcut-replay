@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Qualify fresh consumer replay using the state, selection and timeout controls from experiment 6."""
+
+import json
+import os
+import random
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / 'qualification/shortcut-replay'
+FLAGS = ['--no-daemon', '--console=plain', *sys.argv[1:]]
+TASK = ':app:test'
+
+
+def gradle(project, arguments):
+    environment = {**os.environ, 'KOMUST_REPLAY_TEST_MAVEN': str(ROOT / 'build/test-maven')}
+    return subprocess.run(
+        ['./gradlew', *arguments, *FLAGS], cwd=project, env=environment,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+
+def replay(project, site, *options):
+    source = next(path for path in (project / 'app/src/main/kotlin').rglob('*.kt')
+                  if f'fun {site}(' in path.read_text())
+    offset = source.read_text().index('>=')
+    report = project / 'build/komust/replay.json'
+    report.unlink(missing_ok=True)
+    result = gradle(project, [
+        ':app:mutationReplay', '--test-task', TASK,
+        '--source', str(source.relative_to(project)), '--start-offset', str(offset),
+        '--end-offset', str(offset + 2), '--original', '>=', '--replacement', '>',
+        '--reach-site', site, *options,
+    ])
+    assert report.is_file(), result.stdout
+    return result, json.loads(report.read_text())
+
+
+def run(report, stage):
+    return next(item for item in report['runs'] if item['stage'] == stage and item['taskPath'] == TASK)
+
+
+def events(report, stage, name):
+    return [event for event in run(report, stage)['events'] if f'[method:{name}()]' in event['id']]
+
+
+def verify_selected(project, *, excluded=False):
+    method = 'excluded' if excluded else 'produce'
+    result, report = replay(project, 'selection', '--prioritize-test', f'{TASK}=suite.SelectionTest.{method}')
+    assert result.returncode == 0, (result.stdout, report)
+    assert report['verdict']['status'] == 'KILLED', report
+    assert '[method:verify()]' in report['verdict']['eventId'], report
+    assert 'previous test produced false' in report['verdict']['reason'], report
+    assert [event['outcome'] for event in events(report, 'LITERAL', 'produce')] == ['STARTED', 'PASSED'], report
+    assert [event['outcome'] for event in events(report, 'LITERAL', 'verify')] == ['STARTED', 'FAILED'], report
+    priority = [event for event in run(report, 'PRIORITY')['events'] if event['kind'] == 'TEST']
+    if excluded:
+        assert not priority, report
+    else:
+        assert len(priority) == 2 and all('produce()' in event['id'] for event in priority), report
+        assert [event['outcome'] for event in priority] == ['STARTED', 'PASSED'], report
+    return report
+
+
+def worker_at_slow_cutoff(project):
+    result, report = replay(project, 'slow', '--test-timeout-seconds', '3')
+    assert result.returncode != 0, result.stdout
+    verdict = report['verdict']
+    assert verdict['status'] == 'INCONCLUSIVE' and verdict['eventId'] is None, (result.stdout, report)
+    assert '3s' in verdict['cutoff'] and 'literal' in verdict['cutoff'], report
+    assert run(report, 'ORIGINAL')['complete'] and not run(report, 'LITERAL')['complete'], report
+    slow = events(report, 'LITERAL', 'slowTest')
+    assert [event['outcome'] for event in slow] == ['STARTED'], report
+    assert run(report, 'LITERAL')['reach']['observations'], report
+    timed_out = int(slow[0]['worker'])
+    try:
+        os.kill(timed_out, 0)
+    except ProcessLookupError:
+        return timed_out
+    raise AssertionError(f'timed-out test JVM {timed_out} is still alive')
+
+
+def verify_timeout(project):
+    primer, prime_report = replay(project, 'primeProcess')
+    assert primer.returncode == 0 and prime_report['verdict']['status'] == 'SURVIVED', (primer.stdout, prime_report)
+    timed_out = worker_at_slow_cutoff(project)
+    assert timed_out not in workers(prime_report), prime_report
+
+    result, report = replay(project, 'victimProcess')
+    assert result.returncode == 0 and report['verdict']['status'] == 'SURVIVED', (result.stdout, report)
+    assert timed_out not in workers(report), report
+    assert events(report, 'LITERAL', 'victimProcessTest')[-1]['outcome'] == 'PASSED', report
+
+    result, report = replay(project, 'slow', '--test-timeout-seconds', '20')
+    assert result.returncode == 0 and report['verdict']['status'] == 'KILLED', (result.stdout, report)
+    assert report['verdict']['cutoff'] is None, report
+    assert '[method:slowTest()]' in report['verdict']['eventId'], report
+    assert 'slow boundary assertion' in report['verdict']['reason'], report
+    assert events(report, 'CONFIRMATION', 'slowTest')[-1]['outcome'] == 'FAILED', report
+    print('3s cutoff discarded the dirty JVM, the next victim passed, and a fresh 20s replay confirmed slowTest', flush=True)
+
+
+def workers(report):
+    return {int(event['worker']) for item in report['runs'] for event in item['events']}
+
+
+def verify_restored_cutoff(project):
+    wrapper = project / 'gradlew'
+    wrapper.rename(project / 'gradlew.delegate')
+    wrapper.write_text("""#!/bin/sh
+for argument in "$@"; do
+    case "$argument" in
+        -Dkomust.replay.capture=*/restored) exit 130 ;;
+    esac
+done
+exec "$0.delegate" "$@"
+""")
+    wrapper.chmod(0o755)
+    result, report = replay(project, 'masked')
+    assert result.returncode != 0, (result.stdout, report)
+    verdict = report['verdict']
+    assert verdict['status'] == 'KILLED' and '[method:maskedTest()]' in verdict['eventId'], report
+    assert 'restored' in verdict['cutoff'] and '130' in verdict['cutoff'], report
+    assert not run(report, 'RESTORED')['complete'], report
+    print('restored cutoff retained the independently confirmed maskedTest failure', flush=True)
+
+
+def verify_seed(project, seed):
+    order = ['primeProcess', 'victimProcess', 'masked', 'primeLocal', 'victimLocal']
+    random.Random(seed).shuffle(order)
+    order += ['selection', 'slow', 'cacheSite']
+    kills = {'masked': 'maskedTest', 'selection': 'verify', 'slow': 'slowTest'}
+    previous_workers = set()
+    for site in order:
+        if site == 'selection':
+            report = verify_selected(project, excluded=seed == 607)
+        else:
+            result, report = replay(project, site)
+            assert result.returncode == 0, (result.stdout, report)
+        verdict = report['verdict']
+        killer = kills.get(site)
+        assert verdict['status'] == ('KILLED' if killer else 'SURVIVED') and verdict['cutoff'] is None, report
+        if killer:
+            assert f'[method:{killer}()]' in verdict['eventId'], report
+        else:
+            assert run(report, 'LITERAL')['reach']['visits'] > 0, report
+            assert run(report, 'CONFIRMATION')['reach']['visits'] > 0, report
+        assert run(report, 'ORIGINAL')['complete'] and run(report, 'RESTORED')['complete'], report
+        assert sum(event['kind'] == 'TEST' and event['outcome'] == 'PASSED'
+                   for event in run(report, 'ORIGINAL')['events']) == 9, report
+        observed_workers = workers(report)
+        assert not previous_workers.intersection(observed_workers), report
+        previous_workers = observed_workers
+        print(f'{seed} {site}: {verdict["status"]}', flush=True)
+
+
+def prepare(project):
+    shutil.copytree(FIXTURE, project)
+    shutil.copy2(ROOT / 'gradlew', project)
+    shutil.copytree(ROOT / 'gradle/wrapper', project / 'gradle/wrapper')
+    return project
+
+
+def main():
+    if 'KOMUST_SHORTCUT_REPLAY_SKIP_PUBLISH' not in os.environ:
+        modules = ('komust-compiler-plugin', 'komust-scope', 'komust-engine', 'komust-gradle-plugin')
+        result = gradle(ROOT, [f':{module}:publishAllPublicationsToTestMavenRepository' for module in modules])
+        print(result.stdout, flush=True)
+        result.check_returncode()
+    with tempfile.TemporaryDirectory(prefix='komust-shortcut-replay-') as directory:
+        checks = os.environ.get('KOMUST_SHORTCUT_REPLAY_CHECKS', 'timeout,restored,600,607').split(',')
+        for check in checks:
+            project = prepare(Path(directory) / check)
+            if check == 'timeout':
+                verify_timeout(project)
+            elif check == 'restored':
+                verify_restored_cutoff(project)
+            elif check == 'selection':
+                verify_selected(project)
+                verify_selected(project, excluded=True)
+            else:
+                verify_seed(project, int(check))
+
+
+if __name__ == '__main__':
+    main()

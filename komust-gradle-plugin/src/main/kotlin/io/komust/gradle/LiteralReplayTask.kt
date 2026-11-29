@@ -26,12 +26,17 @@ abstract class LiteralReplayTask : DefaultTask() {
     @get:Internal abstract val offline: Property<Boolean>
     @get:Internal abstract val authoredCatalog: RegularFileProperty
     @get:Internal abstract val authoredEditId: Property<String>
+    @get:Internal abstract val reuseVerifiedVerdict: Property<Boolean>
+
+    @Option(option = "reuse-verified-verdict", description = "Reuse an exact verdict for a closed-input consumer build.")
+    fun enableVerdictReuse(value: Boolean) = reuseVerifiedVerdict.set(value)
 
     @Option(option = "edit", description = "Replay one identity from the mutationDiscover catalog.")
     fun selectAuthoredEdit(value: String) = authoredEditId.set(value)
 
     @get:Internal abstract val qualifiedIr: Property<Boolean>
     @get:Internal abstract val replayKotlinVersion: Property<String>
+    @get:Internal abstract val replayMaxWorkers: Property<Int>
     @get:Internal abstract val replayProjectProperties: MapProperty<String, String>
     @get:Internal abstract val enabledOperators: SetProperty<String>
     @get:Internal abstract val disabledOperators: SetProperty<String>
@@ -47,6 +52,16 @@ abstract class LiteralReplayTask : DefaultTask() {
 
     @Option(option = "test-tasks", description = "Ordered comma-separated paths of existing Gradle Test tasks.")
     fun selectTestTasks(value: String) = testTasks.set(value.split(','))
+
+    @get:Internal abstract val testPriority: Property<String>
+
+    @Option(option = "prioritize-test", description = "Try a test pattern in a declared task before running the full suites (TASK=PATTERN).")
+    fun selectTestPriority(value: String) = testPriority.set(value)
+
+    @get:Internal abstract val testTimeoutSeconds: Property<String>
+
+    @Option(option = "test-timeout-seconds", description = "Stop replay when a Gradle Test task exceeds this budget.")
+    fun selectTestTimeout(value: String) = testTimeoutSeconds.set(value)
 
     @get:Internal abstract val reachSite: Property<String>
 
@@ -88,6 +103,8 @@ abstract class LiteralReplayTask : DefaultTask() {
         if (paths.isEmpty() || paths.any { !it.matches(pathPattern) } || paths.size != paths.toSet().size) {
             throw GradleException("Literal replay requires distinct existing Gradle Test paths via --test-task or --test-tasks.")
         }
+        val priority = replayPriority(testPriority.orNull, paths)
+        val timeout = replayTimeout(testTimeoutSeconds.orNull)
         val id = authoredEditId.orNull
         val edit = if (id == null) {
             explicitEdit()
@@ -118,19 +135,33 @@ abstract class LiteralReplayTask : DefaultTask() {
         val runs = mutableListOf<ReplayRun>()
         var inputs: ReplayInputs? = null
         var stopped: Exception? = null
+        var result = ReplayResult()
+        val reuse = if (reuseVerifiedVerdict.getOrElse(false) && priority == null && timeout == null && initialRoute?.binding == null) {
+            ReplayVerdictReuse(output.resolve("komust/verdict-cache"))
+        } else {
+            null
+        }
         try {
             val pending = ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Replay has not completed its original stage.",
                 cutoff = "The original test tasks have not finished.")
-            writeReplayReport(report, edit, paths, inputs, runs, pending)
-            val runner = LiteralReplay(root, scratch, paths, offline.get(),
+            writeReplayReport(report, edit, paths, inputs, runs, pending, priority, timeout)
+            val runner = LiteralReplay(
+                root, scratch, paths, offline.get(),
                 buildOutputs.get().map { File(it).canonicalFile.toPath() }.toSet() + setOf(output),
-                reachSite.orNull, rebuildTasks.get(), irBinding = initialRoute?.binding,
-                projectProperties = replayProjectProperties.get())
-            runner.replay(edit, { replayInputs ->
+                reachSite = reachSite.orNull,
+                rebuildTasks = rebuildTasks.get(),
+                testTimeoutSeconds = timeout,
+                priority = priority,
+                verdictReuse = reuse,
+                irBinding = initialRoute?.binding,
+                projectProperties = replayProjectProperties.get(),
+                maxWorkers = replayMaxWorkers.orNull,
+            )
+            result = runner.replay(edit, { replayInputs ->
                 inputs = replayInputs
                 val start = replayInputs.source.take(edit.startOffset)
                 val end = replayInputs.source.take(edit.endOffset)
-                logger.lifecycle("komust: literal replay ${paths.joinToString()} with fresh tasks, build-cache and verdict reuse off")
+                logger.lifecycle("komust: literal replay ${paths.joinToString()} with fresh Gradle Test tasks on a verdict miss")
                 if (id != null) logger.lifecycle("komust: authored edit $id")
                 logger.lifecycle("komust: ${edit.path}:${location(start)}-${location(end)} [${edit.startOffset}, ${edit.endOffset})")
                 logger.lifecycle("komust: -${edit.original}\nkomust: +${edit.replacement}")
@@ -141,7 +172,7 @@ abstract class LiteralReplayTask : DefaultTask() {
                 if (run.stage != ReplayStage.CONFIRMATION) logTests(run)
                 if (run.taskPath == paths.last()) {
                     val unfinished = GradleException("Replay has not completed after ${run.stage.label}.")
-                    writeReplayReport(report, edit, paths, inputs, runs, replayVerdict(edit, runs, unfinished))
+                    writeReplayReport(report, edit, paths, inputs, runs, replayVerdict(edit, runs, unfinished), priority, timeout)
                 }
             })
         } catch (failure: Exception) {
@@ -150,9 +181,18 @@ abstract class LiteralReplayTask : DefaultTask() {
         } finally {
             val interrupted = Thread.interrupted()
             try {
-                val verdict = replayVerdict(edit, runs, stopped)
                 val route = initialRoute?.let { verifyIrReplay(it, runs, scratch) }
-                writeReplayReport(report, edit, paths, inputs, runs, verdict, route = route)
+                val hit = result.reuse
+                val verdict = hit?.verdict ?: replayVerdict(edit, runs, stopped)
+                val evidence = writeReplayReport(report, edit, paths, inputs, runs, verdict, priority, timeout,
+                    reuse = hit, cacheEnabled = reuse != null, inputProof = result.proof, route = route)
+                if (hit != null) {
+                    logger.lifecycle("komust: per-edit verdict cache hit → ${hit.evidenceFile}")
+                } else {
+                    val complete = stopped == null && runs.isNotEmpty() && runs.all { it.observation.complete }
+                    reuse?.record(edit.witnessFingerprint(), result.proof, verdict, evidence, complete)
+                    logger.lifecycle("komust: fresh Gradle test executions=${runs.count { it.observation.events.isNotEmpty() }}")
+                }
                 logger.lifecycle("komust: ${verdict.status}: ${verdict.reason}")
                 logger.lifecycle("komust: replay report → $report")
             } finally {

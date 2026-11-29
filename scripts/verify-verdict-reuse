@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Compare verified mutationTest verdict reuse with fresh experiment-six controls."""
+
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "qualification/shortcut-replay"
+SITE = Path("app/src/main/kotlin/fixture/CacheSite.kt")
+TESTS = Path("app/src/test/java/suite")
+RESOURCE = Path("app/src/test/resources/input.txt")
+ORIGINAL = 'lab.Trace.value("cacheSite", n) >= 5'
+REPLACEMENT = 'lab.Trace.value("cacheSite", n) > 5'
+AUTHORED_PROBE = "5f1a542916e93be72b775e3eaa6c6eed74499becfdffa5e80c54813b5f50f78c"
+TOKEN_PROBE = "2eb8997d1186b98a3ce3be5df5274860c32bf561796c524d7e9fdc83e6dd327a"
+PUBLISH = [
+    f":{module}:publishAllPublicationsToTestMavenRepository"
+    for module in ("komust-compiler-plugin", "komust-scope", "komust-engine", "komust-gradle-plugin")
+]
+FLAGS = ["--console=plain", *sys.argv[1:]]
+ENVIRONMENT = {**os.environ, "KOMUST_REPLAY_TEST_MAVEN": str(ROOT / "build/test-maven")}
+ADDED = """package suite;
+
+import fixture.CacheSiteKt;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+public class AddedTest {
+    @Test public void addedBoundary() {
+        assertTrue(CacheSiteKt.cacheSite(5), "new boundary");
+    }
+}
+"""
+
+
+def gradle(project, *arguments):
+    result = subprocess.run(
+        ["./gradlew", *arguments, *FLAGS], cwd=project, env=ENVIRONMENT,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    assert result.returncode == 0, result.stdout
+    return result.stdout
+
+
+def prepare(project):
+    shutil.copytree(FIXTURE, project)
+    shutil.copy2(ROOT / "gradlew", project)
+    shutil.copytree(ROOT / "gradle/wrapper", project / "gradle/wrapper")
+    if os.getenv("JAVA_HOME"):
+        properties = project / "gradle.properties"
+        properties.write_text(properties.read_text() + (
+            "\norg.gradle.java.installations.auto-detect=false"
+            "\norg.gradle.java.installations.fromEnv=JAVA_HOME\n"
+        ))
+    build = project / "build.gradle"
+    build.write_text(build.read_text().replace(
+        "apply plugin:'io.komust'", "apply plugin:'io.komust'\n    komust.operators.enable('relational')",
+    ))
+    # The stock fixture qualifies the exact comparator token edit. Discovery
+    # reports the same patch with the full comparator expression as its span.
+    trace = project / "signal/src/main/java/lab/Trace.java"
+    trace.write_text(trace.read_text().replace(TOKEN_PROBE, AUTHORED_PROBE))
+    (project / TESTS / "Helper.java").write_text(
+        "package suite;\npublic class Helper { public static int input() { return Values.input(); } }\n",
+    )
+    set_helper(project, 6)
+
+
+def set_helper(project, value):
+    (project / TESTS / "Values.java").write_text(
+        f"package suite;\npublic class Values {{ public static int input() {{ return {value}; }} }}\n",
+    )
+
+
+def invoke(project, *, cache):
+    log = gradle(
+        project, ":app:mutationTest", "--verified", "--files", str(SITE), "--reach-site", "cacheSite",
+        "--reuse-verified-verdict" if cache else "--no-cache",
+    )
+    # A verdict hit still executes the public task. Gradle task-level reuse is
+    # reported independently and cannot stand in for this check.
+    assert "> Task :app:mutationTest\n" in log, log
+    artifacts = project.glob("**/build/komust/verified/*/replay.json")
+    matching = []
+    for file in artifacts:
+        report = json.loads(file.read_text())
+        if report["edit"]["path"] == str(SITE) and report["edit"]["original"] == ORIGINAL and report["edit"]["replacement"] == REPLACEMENT:
+            matching.append((file, report))
+    assert len(matching) == 1, log
+    return matching[0]
+
+
+def assert_verdict(report, status, method=None, detail=None):
+    verdict = report["verdict"]
+    assert verdict["status"] == status and verdict["cutoff"] is None, report
+    if method:
+        assert verdict["taskPath"] == ":app:test" and method in verdict["eventId"], verdict
+        assert detail in verdict["reason"], verdict
+
+
+def assert_fresh(report, cache_state, leaves=None):
+    provenance = report["provenance"]
+    assert provenance["verdict"] == "FRESH" and provenance["verdictCache"] == cache_state, provenance
+    assert provenance["freshTestTaskExecutions"] == len(report["runs"]) == 4, provenance
+    if leaves:
+        baseline = next(run for run in report["runs"] if run["stage"] == "ORIGINAL")
+        assert sum(e["kind"] == "TEST" and e["outcome"] == "PASSED" for e in baseline["events"]) == leaves, baseline
+
+
+def assert_hit(file, report, cold):
+    provenance = report["provenance"]
+    assert provenance["verdict"] == "REUSED" and provenance["verdictCache"] == "HIT", provenance
+    assert provenance["freshTestTaskExecutions"] == 0 and not report["runs"], report
+    evidence = file.parent / provenance["evidenceFile"]
+    content = evidence.read_bytes()
+    assert hashlib.sha256(content).hexdigest() == provenance["evidenceId"], provenance
+    original = json.loads(content)["evidence"]
+    assert original == cold, original
+    assert_fresh(original, "MISS", leaves=9)
+
+
+def pair(workers, warm, control, expected, *, hit_origin=None, leaves=9):
+    cached = workers.submit(invoke, warm, cache=True)
+    fresh = workers.submit(invoke, control, cache=False)
+    file, observed = cached.result()
+    _, reference = fresh.result()
+    for report in (observed, reference):
+        assert_verdict(report, *expected)
+    assert observed["verdict"] == reference["verdict"], (observed["verdict"], reference["verdict"])
+    assert_fresh(reference, "DISABLED", leaves)
+    if hit_origin is None:
+        assert_fresh(observed, "MISS", leaves)
+    else:
+        assert_hit(file, observed, hit_origin)
+    return observed
+
+
+def verify(warm, control):
+    # Original experiment fixture keeps both the covering test and the immediate
+    # helper identical across the last helper change. The dependency is two hops away.
+    for project in warm, control:
+        prepare(project)
+    projects = (warm, control)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        cold = pair(workers, warm, control, ("SURVIVED",))
+        pair(workers, warm, control, ("SURVIVED",), hit_origin=cold)
+        print("Unchanged weak suite: survived, verified cache hit, zero fresh test tasks", flush=True)
+
+        for project in projects:
+            (project / TESTS / "AddedTest.java").write_text(ADDED)
+        pair(workers, warm, control, ("KILLED", "addedBoundary()", "new boundary"), leaves=10)
+        print("Added boundary: killed by AddedTest.addedBoundary()", flush=True)
+
+        for project in projects:
+            (project / TESTS / "AddedTest.java").unlink()
+            set_helper(project, 5)
+        pair(workers, warm, control, ("KILLED", "usesInputs()", "helper boundary"))
+        print("Two-hop helper: killed by CacheTest.usesInputs()", flush=True)
+
+        for project in projects:
+            set_helper(project, 6)
+            (project / RESOURCE).write_text("5\n")
+        pair(workers, warm, control, ("KILLED", "usesInputs()", "resource boundary"))
+        print("Resource set to 5: killed by CacheTest.usesInputs()", flush=True)
+
+        for project in projects:
+            (project / RESOURCE).write_text("6\n")
+        pair(workers, warm, control, ("SURVIVED",))
+        print("Resource restored to 6: survived after fresh execution", flush=True)
+
+
+if __name__ == "__main__":
+    print(gradle(ROOT, *PUBLISH), flush=True)
+    with tempfile.TemporaryDirectory(prefix="komust-verdict-reuse-") as directory:
+        scratch = Path(directory)
+        verify(scratch / "with-reuse", scratch / "cache-off")

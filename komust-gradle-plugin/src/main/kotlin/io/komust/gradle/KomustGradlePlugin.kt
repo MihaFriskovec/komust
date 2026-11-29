@@ -164,6 +164,7 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 task.verifiedRebuildTasks.set(target.provider { downstreamReplayCompilations(target) })
                 task.verifiedStandalone.set(target.provider { target.gradle.includedBuilds.isEmpty() })
                 task.verifiedOffline.set(target.gradle.startParameter.isOffline)
+                task.verifiedMaxWorkers.set(target.gradle.startParameter.maxWorkerCount)
                 task.verifiedProjectProperties.set(target.gradle.startParameter.projectProperties)
             }
             target.tasks.register("mutationReplay", LiteralReplayTask::class.java) { task ->
@@ -171,6 +172,7 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 task.description = "Replays one authored Kotlin source edit with the consumer's Gradle Test tasks."
                 task.ownerModule.set(target.path)
                 task.replayKotlinVersion.set(runCatching { target.getKotlinPluginVersion() }.getOrDefault("unknown"))
+                task.replayMaxWorkers.set(target.gradle.startParameter.maxWorkerCount)
                 task.replayProjectProperties.set(target.gradle.startParameter.projectProperties)
                 task.enabledOperators.set(extension.operators.enabled)
                 task.disabledOperators.set(extension.operators.disabled)

@@ -12,6 +12,8 @@ Verified replay currently requires a standalone JVM Gradle build with an executa
 
 The owning project writes `build/komust/verified-report.json`. Each finding records the authored identity, exact span, chosen backend, routing reason, and consumer verdict. The finding links to its `verified/<id>/replay.json`, which contains the individual task and JUnit outcomes. A red or empty baseline stops the campaign. A surviving literal candidate requires an exact expression witness and a complete independent confirmation. Use `--reach-site` for a single discovered edit with the corresponding verified witness.
 
+Use `--prioritize-test TASK=PATTERN` for an initial focused replay while keeping the full declared suites, or `--test-timeout-seconds` for a per-task deadline. An opt-in `--reuse-verified-verdict` allows a literal verdict cache hit when the recorded consumer inputs match. The report includes cache provenance. Use `--no-cache` for a fresh control.
+
 ## IR eligibility
 
 The default frozen matrix admits the measured short-circuit AND → OR, the delegate’s missing-key default 1 → 0, and the sequence’s `take(2)` → `take(1)`. Experimental operator opt-in also admits the measured whole Elvis fallback. This gives three of 17 benchmark edits by default and four of 17 with the option enabled. The eight-entry authored catalog covers one and two of those IR-eligible edits, respectively. The eleven qualified non-inline comparison sites belong to a separate consumer replay set. Use `komust.operators.enable("relational")` to discover the optional `>=` → `>` edit. Other contexts and public inline declarations use literal replay.

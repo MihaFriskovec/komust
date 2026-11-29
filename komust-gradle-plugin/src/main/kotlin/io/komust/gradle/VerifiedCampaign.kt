@@ -28,9 +28,14 @@ internal fun MutationTestTask.runVerifiedCampaign() {
         throw GradleException("Verified mutation testing requires distinct Gradle Test task paths.")
     }
 
+    val priority = replayPriority(verifiedPriority.orNull, tasks)
+    val timeout = replayTimeout(verifiedTimeout.orNull)
+    val reuseEnabled = reuseVerifiedVerdict.getOrElse(false) && !noCache.getOrElse(false) &&
+        priority == null && timeout == null
     val root = verifiedRoot.get().asFile.canonicalFile.toPath()
     val outputs = verifiedBuildOutputs.get().map { Path.of(it).toFile().canonicalFile.toPath() }.toSet()
     val output = outputDirectory.get().asFile.toPath()
+    val cache = if (reuseEnabled) ReplayVerdictReuse(output.resolve("verdict-cache")) else null
     val catalog = verifiedCatalog.get().asFile.toPath()
     val findings = mutableListOf<JsonObject>()
     val report = output.resolve("verified-report.json")
@@ -48,10 +53,14 @@ internal fun MutationTestTask.runVerifiedCampaign() {
         var stopped: Exception? = null
         var route = qualifiedIrRoute(edit, Files.readString(root.resolve(edit.path)), kotlinVersion.get(),
             allowExperimentalElvis = site.operator == "elvis-default")
+        val reuse = cache.takeIf { route.binding == null }
+        var result = ReplayResult()
         try {
-            LiteralReplay(root, scratch, tasks, verifiedOffline.get(), outputs,
+            result = LiteralReplay(root, scratch, tasks, verifiedOffline.get(), outputs,
                 reachSite = verifiedReachSite.orNull, rebuildTasks = verifiedRebuildTasks.get(),
+                testTimeoutSeconds = timeout, priority = priority, verdictReuse = reuse,
                 irBinding = route.binding, projectProperties = verifiedProjectProperties.get(),
+                maxWorkers = verifiedMaxWorkers.orNull,
             ).replay(edit, { inputs = it }, runs::add)
         } catch (failure: Exception) {
             stopped = failure
@@ -61,11 +70,15 @@ internal fun MutationTestTask.runVerifiedCampaign() {
             try {
                 route = verifyIrReplay(route, runs, scratch)
                 val backend = if (route.binding == null) "literal" else "ir"
-                val verdict = replayVerdict(edit, runs, stopped)
+                val verdict = result.reuse?.verdict ?: replayVerdict(edit, runs, stopped)
                 val replayPath = "verified/$id/replay.json"
                 val replay = output.resolve(replayPath)
-                writeReplayReport(replay, edit, tasks, inputs, runs, verdict, route = route)
-                val evidence = Json.parseToJsonElement(Files.readString(replay)).jsonObject
+                val evidence = writeReplayReport(replay, edit, tasks, inputs, runs, verdict, priority, timeout,
+                    reuse = result.reuse, cacheEnabled = reuse != null, inputProof = result.proof, route = route)
+                if (result.reuse == null) {
+                    val complete = stopped == null && runs.isNotEmpty() && runs.all { it.observation.complete }
+                    reuse?.record(edit.witnessFingerprint(), result.proof, verdict, evidence, complete)
+                }
                 findings.add(buildJsonObject {
                     put("edit", JsonObject(evidence.getValue("edit").jsonObject + mapOf(
                         "sourceSet" to JsonPrimitive(site.sourceSet),
@@ -75,6 +88,7 @@ internal fun MutationTestTask.runVerifiedCampaign() {
                     put("backend", backend)
                     put("routingReason", route.reason)
                     put("verdict", evidence.getValue("verdict"))
+                    put("provenance", evidence.getValue("provenance"))
                     put("evidence", replayPath)
                 })
                 writeCampaignReport(report, tasks, findings, stopped == null && findings.size == authored.size)

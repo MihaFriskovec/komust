@@ -67,6 +67,10 @@ public abstract class MutationTestTask : DefaultTask() {
     public abstract val tests: Property<String>
 
     @get:Input @get:Optional
+    @get:Option(option = "reuse-verified-verdict", description = "Reuse exact verdicts for a closed-input verified campaign")
+    public abstract val reuseVerifiedVerdict: Property<Boolean>
+
+    @get:Input @get:Optional
     @get:Option(option = "no-cache", description = "Bypass the cross-run mutant-result cache for this run")
     public abstract val noCache: Property<Boolean>
 
@@ -81,6 +85,14 @@ public abstract class MutationTestTask : DefaultTask() {
     @get:Option(option = "reach-site", description = "Verified expression probe ID for a campaign with one authored edit.")
     public abstract val verifiedReachSite: Property<String>
 
+    @get:Input @get:Optional
+    @get:Option(option = "prioritize-test", description = "Try a declared test filter before the full verified tasks (TASK=PATTERN).")
+    public abstract val verifiedPriority: Property<String>
+
+    @get:Input @get:Optional
+    @get:Option(option = "test-timeout-seconds", description = "Stop a verified Gradle Test task after this many seconds.")
+    public abstract val verifiedTimeout: Property<String>
+
     @get:Internal internal abstract val verifiedRoot: DirectoryProperty
     @get:Internal internal abstract val verifiedCatalog: RegularFileProperty
     @get:Internal internal abstract val verifiedBuildOutputs: ListProperty<String>
@@ -88,6 +100,7 @@ public abstract class MutationTestTask : DefaultTask() {
     @get:Internal internal abstract val verifiedStandalone: Property<Boolean>
     @get:Internal internal abstract val verifiedOffline: Property<Boolean>
     @get:Internal internal abstract val verifiedOwner: Property<String>
+    @get:Internal internal abstract val verifiedMaxWorkers: Property<Int>
     @get:Internal internal abstract val verifiedProjectProperties: MapProperty<String, String>
 
     // --- Wired by the plugin from the Gradle model ------------------------
@@ -137,6 +150,11 @@ public abstract class MutationTestTask : DefaultTask() {
         if (verified.get()) {
             runVerifiedCampaign()
             return
+        }
+
+        if (verifiedReachSite.isPresent || verifiedPriority.isPresent || verifiedTimeout.isPresent ||
+            reuseVerifiedVerdict.getOrElse(false)) {
+            throw org.gradle.api.GradleException("The requested replay options require verified mutation testing.")
         }
 
         val jacocoAgent = engineClasspath.files.firstOrNull { it.name.matches(JACOCO_AGENT) }
