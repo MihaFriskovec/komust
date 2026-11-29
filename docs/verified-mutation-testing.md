@@ -1,0 +1,21 @@
+# Verified Kotlin/JVM mutation testing
+
+Run `./gradlew mutationTest --verified --all` to discover authored Kotlin edits and replay each against the consumer’s ordinary Gradle `Test` tasks. Supply `--files`, `--scope`, or `--since` to select a narrower scope. The task defaults to the owning project’s `test` task. Use the following Kotlin DSL to enable verified mode and include additional test tasks, in order.
+
+```kotlin
+komust {
+    verifiedTestTasks.set(listOf(":app:test", ":app:integrationTest"))
+}
+```
+
+Verified replay currently requires a standalone JVM Gradle build with an executable wrapper and in-project build directories. It isolates source changes in copied builds and rebuilds affected downstream JVM consumers. Each task uses its configured Gradle test classpath, filters, properties, resources, and lifecycle. Run `mutationTest` without verified mode for the legacy engine and its report format.
+
+The owning project writes `build/komust/verified-report.json`. Each finding records the authored identity, exact span, chosen backend, routing reason, and consumer verdict. The finding links to its `verified/<id>/replay.json`, which contains the individual task and JUnit outcomes. A red or empty baseline stops the campaign. A surviving literal candidate requires an exact expression witness and a complete independent confirmation. Use `--reach-site` for a single discovered edit with the corresponding verified witness.
+
+## IR eligibility
+
+The default frozen matrix admits the measured short-circuit AND → OR, the delegate’s missing-key default 1 → 0, and the sequence’s `take(2)` → `take(1)`. Experimental operator opt-in also admits the measured whole Elvis fallback. This gives three of 17 benchmark edits by default and four of 17 with the option enabled. The eight-entry authored catalog covers one and two of those IR-eligible edits, respectively. The eleven qualified non-inline comparison sites belong to a separate consumer replay set. Use `komust.operators.enable("relational")` to discover the optional `>=` → `>` edit. Other contexts and public inline declarations use literal replay.
+
+An IR candidate must have the recorded source fingerprint and the exact patch. The compiler version needs to match the qualified build, and the ordinary compilation’s manifest must bind the authored offsets to one activation ID and the expected JVM class. Test JVMs record the running class and code-source location at the guard. Komust compares original with inactive IR and the independent literal build with active IR in fresh executions. Missing evidence or disagreement sends the finding to literal replay and records the reason. Rerun the qualification before promoting another source construct or compiler version.
+
+`mutationReplay --qualified-ir` requests the same comparisons for a single explicit benchmark edit. See [literal replay](literal-replay.md) for source span options and [the authored catalog fixture](../qualification/authored-catalog/README.md) for the full reference matrix.

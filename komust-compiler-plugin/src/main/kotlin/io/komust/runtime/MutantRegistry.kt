@@ -56,4 +56,7 @@ public object MutantRegistry {
  * Kept as a top-level function so the injected IR is a plain static call with a
  * single string argument — the smallest possible woven footprint.
  */
-public fun mutantActive(id: String): Boolean = MutantRegistry.isActive(id)
+public fun mutantActive(id: String): Boolean {
+    val replay = QualifiedReplaySwitch.current
+    return if (replay == null) MutantRegistry.isActive(id) else replay.isActive(id)
+}

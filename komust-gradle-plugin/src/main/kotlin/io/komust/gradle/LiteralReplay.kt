@@ -44,10 +44,14 @@ internal data class ReplayEdit(
     }
 }
 
-internal enum class ReplayStage(val label: String) {
+internal enum class ReplayStage(val label: String, val ir: Boolean = false, val activeIr: Boolean = false) {
     ORIGINAL("original"),
     LITERAL("literal"),
     CONFIRMATION("confirmation"),
+    IR_INACTIVE("ir-inactive", ir = true),
+    IR_ACTIVE("ir-active", ir = true, activeIr = true),
+    IR_INACTIVE_CONFIRMATION("ir-inactive-confirmation", ir = true),
+    IR_ACTIVE_CONFIRMATION("ir-active-confirmation", ir = true, activeIr = true),
     RESTORED("restored"),
 }
 
@@ -99,6 +103,8 @@ internal class LiteralReplay(
     private val buildOutputs: Set<Path> = setOf(projectRoot.resolve("build")),
     private val reachSite: String? = null,
     private val rebuildTasks: List<String> = emptyList(),
+    private val irBinding: IrReplayBinding? = null,
+    private val projectProperties: Map<String, String> = emptyMap(),
 ) {
     fun replay(
         edit: ReplayEdit,
@@ -132,19 +138,29 @@ internal class LiteralReplay(
         val rebuildScript = if (rebuildTasks.isEmpty()) null else scratchRoot.resolve("rebuild.gradle").also { script ->
             javaClass.getResourceAsStream("literal-rebuild.init.gradle")!!.use { Files.copy(it, script) }
         }
+        val irScript = irBinding?.let {
+            scratchRoot.resolve("qualified-ir.gradle").also { script ->
+                javaClass.getResourceAsStream("qualified-ir-replay.init.gradle")!!.use { Files.copy(it, script) }
+            }
+        }
         val listener = scratchRoot.resolve("replay-listener.jar")
         javaClass.getResourceAsStream("/replay-listener.jar")!!.use { Files.copy(it, listener) }
 
         val runs = mutableListOf<ReplayRun>()
         for (stage in ReplayStage.entries) {
-            if (stage == ReplayStage.CONFIRMATION && !needsConfirmation(runs)) continue
+            if (stage.ir && irScript == null) continue
+            if (stage == ReplayStage.CONFIRMATION && irScript == null && !needsConfirmation(runs)) continue
             val stageRoot = scratchRoot.resolve(stage.label)
             val project = stageRoot.resolve("project")
             copyTree(snapshot, project)
             if (stage == ReplayStage.LITERAL || stage == ReplayStage.CONFIRMATION) {
                 Files.writeString(project.resolve(snapshot.relativize(source)), replacement)
             }
-            runTests(stage, stageRoot, project, initScript, rebuildScript, listener, edit.witnessFingerprint()) { run ->
+            val irArguments = if (stage.ir) {
+                checkNotNull(irBinding).commandArguments(checkNotNull(irScript), stageRoot, edit.module, stage.activeIr)
+            } else emptyList()
+            runTests(stage, stageRoot, project, initScript, rebuildScript, listener, edit.witnessFingerprint(),
+                irArguments) { run ->
                 runs.add(run)
                 observe(run)
             }
@@ -172,6 +188,7 @@ internal class LiteralReplay(
         rebuildScript: Path?,
         listener: Path,
         witnessFingerprint: String,
+        irArguments: List<String>,
         observe: (ReplayRun) -> Unit,
     ) {
         val captures = testTasks.indices.map { Files.createDirectory(stageRoot.resolve("task-$it")) }
@@ -191,6 +208,8 @@ internal class LiteralReplay(
                 add("-Dkomust.replay.reachSite=$reachSite")
                 add("-Dkomust.replay.reachEdit=$witnessFingerprint")
             }
+            addAll(irArguments)
+            projectProperties.forEach { (key, value) -> add("-P$key=$value") }
             addAll(testTasks)
         }
         val execution = runCatching {

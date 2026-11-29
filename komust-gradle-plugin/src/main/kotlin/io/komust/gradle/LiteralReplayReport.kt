@@ -24,7 +24,7 @@ internal data class ReplayVerdict(
 )
 
 internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exception?): ReplayVerdict {
-    val incomplete = runs.firstNotNullOfOrNull { run ->
+    val incomplete = runs.filterNot { it.stage.ir }.firstNotNullOfOrNull { run ->
         run.rebuilds.filter { !it.completed || (it.module == edit.module && it.status == "NO_SOURCES") }
             // An upstream failure can prevent several downstream tasks from running.
             .minByOrNull { rebuild ->
@@ -133,6 +133,7 @@ internal fun writeReplayReport(
     inputs: ReplayInputs?,
     runs: List<ReplayRun>,
     verdict: ReplayVerdict,
+    route: ReplayRoute? = null,
 ) {
     val report = buildJsonObject {
         put("schemaVersion", 1)
@@ -149,6 +150,12 @@ internal fun writeReplayReport(
         put("tasks", buildJsonArray { paths.forEach { add(it) } })
         put("inputsSha256", inputs?.fingerprint)
         put("wrapper", inputs?.wrapper)
+        if (route != null) {
+            put("backend", if (route.binding == null) "literal" else "ir")
+            put("routingReason", route.reason)
+            put("activationId", route.activationId)
+            put("jvmClass", route.binding?.binaryClass)
+        }
         put("verdict", buildJsonObject {
             put("status", verdict.status.name)
             put("reason", verdict.reason)

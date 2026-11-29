@@ -3,6 +3,9 @@ package io.komust.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
@@ -67,6 +70,26 @@ public abstract class MutationTestTask : DefaultTask() {
     @get:Option(option = "no-cache", description = "Bypass the cross-run mutant-result cache for this run")
     public abstract val noCache: Property<Boolean>
 
+    @get:Input
+    @get:Option(option = "verified", description = "Replay authored Kotlin edits with the consumer's ordinary Test tasks.")
+    public abstract val verified: Property<Boolean>
+
+    @get:Input
+    public abstract val verifiedTestTasks: ListProperty<String>
+
+    @get:Input @get:Optional
+    @get:Option(option = "reach-site", description = "Verified expression probe ID for a campaign with one authored edit.")
+    public abstract val verifiedReachSite: Property<String>
+
+    @get:Internal internal abstract val verifiedRoot: DirectoryProperty
+    @get:Internal internal abstract val verifiedCatalog: RegularFileProperty
+    @get:Internal internal abstract val verifiedBuildOutputs: ListProperty<String>
+    @get:Internal internal abstract val verifiedRebuildTasks: ListProperty<String>
+    @get:Internal internal abstract val verifiedStandalone: Property<Boolean>
+    @get:Internal internal abstract val verifiedOffline: Property<Boolean>
+    @get:Internal internal abstract val verifiedOwner: Property<String>
+    @get:Internal internal abstract val verifiedProjectProperties: MapProperty<String, String>
+
     // --- Wired by the plugin from the Gradle model ------------------------
 
     @get:Classpath
@@ -110,6 +133,11 @@ public abstract class MutationTestTask : DefaultTask() {
     public fun mutationTest() {
         val out = outputDirectory.get().asFile
         out.mkdirs()
+
+        if (verified.get()) {
+            runVerifiedCampaign()
+            return
+        }
 
         val jacocoAgent = engineClasspath.files.firstOrNull { it.name.matches(JACOCO_AGENT) }
             ?: error(

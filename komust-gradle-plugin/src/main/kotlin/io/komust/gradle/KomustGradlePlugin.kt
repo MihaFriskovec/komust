@@ -109,8 +109,8 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.group = GROUP
             task.description = "Runs komust mutation testing over the git-modified production sources."
             task.outputDirectory.set(komustDir)
-            task.engineClasspath.from(engineClasspath)
-            task.runtimeGuardClasspath.from(runtimeGuardClasspath)
+            task.engineClasspath.from(target.provider { if (task.verified.get()) target.files() else engineClasspath.get() })
+            task.runtimeGuardClasspath.from(target.provider { if (task.verified.get()) target.files() else runtimeGuardClasspath.get() })
             task.workers.set(extension.workers)
             task.timeoutFactor.set(extension.timeoutFactor)
             task.cache.set(extension.cache)
@@ -118,7 +118,10 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.consoleSurvivorsOnly.set(extension.output.consoleSurvivorsOnly)
             task.komustVersion.set(komustVersion)
             task.kotlinVersion.set(runCatching { target.getKotlinPluginVersion() }.getOrDefault("unknown"))
-            task.dependsOn(resolveScope)
+            task.verifiedTestTasks.set(extension.verifiedTestTasks)
+            task.verified.convention(extension.verifiedTestTasks.map { it.isNotEmpty() })
+            task.dependsOn(target.provider { if (task.verified.get()) emptyList() else listOf(resolveScope) })
+            task.outputs.upToDateWhen { !task.verified.get() }
         }
         val upToDateNotice = target.tasks.register("komustMutationTestUpToDateNotice") { task ->
             task.description = "Shows where the existing komust reports are when mutationTest is up-to-date."
@@ -151,10 +154,27 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             )
             wireMutationCompilation(target)
             wireAuthoredDiscovery(target)
+            mutationTest.configure { task ->
+                task.verifiedOwner.set(target.path)
+                task.verifiedCatalog.set(target.layout.buildDirectory.file("komust/authored-edits-main.json"))
+                task.verifiedRoot.set(target.rootProject.layout.projectDirectory)
+                task.verifiedBuildOutputs.set(target.provider {
+                    target.rootProject.allprojects.map { it.layout.buildDirectory.get().asFile.absolutePath }
+                })
+                task.verifiedRebuildTasks.set(target.provider { downstreamReplayCompilations(target) })
+                task.verifiedStandalone.set(target.provider { target.gradle.includedBuilds.isEmpty() })
+                task.verifiedOffline.set(target.gradle.startParameter.isOffline)
+                task.verifiedProjectProperties.set(target.gradle.startParameter.projectProperties)
+            }
             target.tasks.register("mutationReplay", LiteralReplayTask::class.java) { task ->
                 task.group = GROUP
                 task.description = "Replays one authored Kotlin source edit with the consumer's Gradle Test tasks."
                 task.ownerModule.set(target.path)
+                task.replayKotlinVersion.set(runCatching { target.getKotlinPluginVersion() }.getOrDefault("unknown"))
+                task.replayProjectProperties.set(target.gradle.startParameter.projectProperties)
+                task.enabledOperators.set(extension.operators.enabled)
+                task.disabledOperators.set(extension.operators.disabled)
+                task.experimentalOperators.set(extension.operators.experimental)
                 task.rebuildTasks.set(target.provider { downstreamReplayCompilations(target) })
                 task.authoredCatalog.set(target.layout.buildDirectory.file("komust/authored-edits-main.json"))
                 task.rootDirectory.set(target.rootProject.layout.projectDirectory)
@@ -186,6 +206,15 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             }
         }
 
+        if (replaysIrIn(project)) {
+            mainCompilation.compileTaskProvider.configure { compile ->
+                (compile as KotlinCompile).apply {
+                    libraries.from(project.configurations.getByName("komustRuntimeGuardClasspath"))
+                    incremental = false
+                }
+            }
+        }
+
         val mutation = kotlinTarget.compilations.create(MUTATION_COMPILATION_NAME)
         mutation.defaultSourceSet.kotlin.setSrcDirs(mainCompilation.defaultSourceSet.kotlin.srcDirs)
 
@@ -203,15 +232,25 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         mutationTest.configure { task ->
             task.classesUnderTest.from(classesDir)
             task.mutationManifests.from(manifestFile)
-            task.dependsOn(mutation.compileTaskProvider)
+            task.dependsOn(project.provider {
+                if (task.verified.get()) emptyList() else listOf(mutation.compileTaskProvider)
+            })
         }
 
         kotlinTarget.compilations.findByName(SourceSet.TEST_SOURCE_SET_NAME)?.let { testCompilation ->
             mutationTest.configure { task ->
-                task.testClassRoots.from(testCompilation.output.classesDirs)
-                task.testRuntimeClasspath.from(testCompilation.runtimeDependencyFiles ?: project.files())
-                task.mainRuntimeClasspath.from(mainCompilation.runtimeDependencyFiles ?: project.files())
-                task.dependsOn(testCompilation.compileTaskProvider)
+                task.testClassRoots.from(project.provider {
+                    if (task.verified.get()) project.files() else testCompilation.output.classesDirs
+                })
+                task.testRuntimeClasspath.from(project.provider {
+                    if (task.verified.get()) project.files() else testCompilation.runtimeDependencyFiles
+                })
+                task.mainRuntimeClasspath.from(project.provider {
+                    if (task.verified.get()) project.files() else mainCompilation.runtimeDependencyFiles
+                })
+                task.dependsOn(project.provider {
+                    if (task.verified.get()) emptyList() else listOf(testCompilation.compileTaskProvider)
+                })
             }
         }
     }
@@ -228,6 +267,17 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.catalog.set(catalog)
             task.dependsOn(discovery.compileTaskProvider)
             task.sources.from(main.defaultSourceSet.kotlin)
+        }
+        mutationTest.configure { task ->
+            task.dependsOn(project.provider {
+                if (task.verified.get()) listOf(discovery.compileTaskProvider) else emptyList()
+            })
+        }
+        discover.configure { discoverTask ->
+            discoverTask.allScope.convention(mutationTest.flatMap { it.allScope })
+            discoverTask.since.convention(mutationTest.flatMap { it.since })
+            discoverTask.files.convention(mutationTest.flatMap { it.files })
+            discoverTask.scopeDocument.convention(mutationTest.flatMap { it.scopeDocument })
         }
         discoveryScope.configure { scope ->
             scope.projectDirectory.set(project.rootProject.layout.projectDirectory)
@@ -276,11 +326,23 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         SubpluginArtifact(pluginGroup, "komust-compiler-plugin", pluginVersion)
 
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
-        kotlinCompilation.name in setOf(MUTATION_COMPILATION_NAME, DISCOVERY_COMPILATION_NAME)
+        kotlinCompilation.name in setOf(MUTATION_COMPILATION_NAME, DISCOVERY_COMPILATION_NAME) ||
+            (kotlinCompilation.name == SourceSet.MAIN_SOURCE_SET_NAME && replaysIrIn(kotlinCompilation.project))
 
     override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.project
         val discovery = kotlinCompilation.name == DISCOVERY_COMPILATION_NAME
+        if (kotlinCompilation.name == SourceSet.MAIN_SOURCE_SET_NAME && replaysIrIn(project)) {
+            return project.provider {
+                listOf(
+                    SubpluginOption("manifest", System.getProperty("komust.replay.irManifest")),
+                    SubpluginOption("projectDir", project.rootDir.absolutePath),
+                    SubpluginOption("disabledOperators", "arithmetic,relational,equality,boolean-logic,boolean-inversion," +
+                        "constant-boundary,boolean-return,nullable-return,increment,empty-return,void-call"),
+                    SubpluginOption("enabledOperators", System.getProperty("komust.replay.irOperator")),
+                )
+            }
+        }
         val scopeBase = if (discovery) "discovery-scope" else "scope"
         val scopeJson = project.layout.buildDirectory.file("komust/$scopeBase.json")
         val scopeMode = project.layout.buildDirectory.file("komust/$scopeBase.mode")
@@ -323,6 +385,9 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             }
         }
     }
+
+    private fun replaysIrIn(project: Project): Boolean =
+        System.getProperty("komust.replay.irOwner") == project.path
 
     internal companion object {
         const val GROUP: String = "verification"

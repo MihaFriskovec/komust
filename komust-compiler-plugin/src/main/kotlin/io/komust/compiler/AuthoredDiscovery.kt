@@ -9,6 +9,7 @@ import java.nio.file.Path
 
 internal enum class AuthoredOperator(val slug: String, val experimental: Boolean = false) {
     ARITHMETIC("arithmetic"),
+    RELATIONAL("relational"),
     RANGE("range-endpoint"),
     LOGIC("boolean-logic"),
     ELVIS("elvis-default", experimental = true),
@@ -30,7 +31,8 @@ internal class AuthoredDiscovery(
 ) : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         val operators = AuthoredOperator.entries.filterTo(mutableSetOf()) {
-            (it.slug in enabled || !it.experimental || experimental) && it.slug !in disabled
+            val onByTier = it != AuthoredOperator.RELATIONAL && (!it.experimental || experimental)
+            (it.slug in enabled || onByTier) && it.slug !in disabled
         }
         AuthoredCatalog.write(
             output,

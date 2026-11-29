@@ -5,6 +5,8 @@ import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.MapProperty
+import org.gradle.api.provider.SetProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.TaskAction
@@ -27,6 +29,16 @@ abstract class LiteralReplayTask : DefaultTask() {
 
     @Option(option = "edit", description = "Replay one identity from the mutationDiscover catalog.")
     fun selectAuthoredEdit(value: String) = authoredEditId.set(value)
+
+    @get:Internal abstract val qualifiedIr: Property<Boolean>
+    @get:Internal abstract val replayKotlinVersion: Property<String>
+    @get:Internal abstract val replayProjectProperties: MapProperty<String, String>
+    @get:Internal abstract val enabledOperators: SetProperty<String>
+    @get:Internal abstract val disabledOperators: SetProperty<String>
+    @get:Internal abstract val experimentalOperators: Property<Boolean>
+
+    @Option(option = "qualified-ir", description = "Compare a qualified edit against repeated inactive and active IR executions.")
+    fun selectQualifiedIr(value: Boolean) = qualifiedIr.set(value)
 
     @get:Internal abstract val testTasks: ListProperty<String>
 
@@ -85,6 +97,22 @@ abstract class LiteralReplayTask : DefaultTask() {
             }
             readAuthoredReplayEdit(authoredCatalog.get().asFile.toPath(), id, root)
         }
+        val initialRoute = if (qualifiedIr.getOrElse(false)) {
+            val source = root.resolve(edit.path).normalize()
+            if (!source.startsWith(root) || !Files.isRegularFile(source)) {
+                throw GradleException("Qualified replay requires a source inside the isolated build: ${edit.path}")
+            }
+            val enabled = enabledOperators.get()
+            val candidate = qualifiedIrRoute(edit, Files.readString(source), replayKotlinVersion.get(),
+                allowExperimentalElvis = experimentalOperators.get() || "elvis-default" in enabled)
+            val operator = candidate.binding?.operator
+            when {
+                operator in disabledOperators.get() -> ReplayRoute(null, "The operator is disabled.")
+                operator == "relational" && operator !in enabled ->
+                    ReplayRoute(null, "Verified non-inline comparators require explicit relational operator opt-in.")
+                else -> candidate
+            }
+        } else null
         val scratch = Files.createTempDirectory("komust-literal-replay-")
         val report = output.resolve("komust/replay.json")
         val runs = mutableListOf<ReplayRun>()
@@ -96,7 +124,8 @@ abstract class LiteralReplayTask : DefaultTask() {
             writeReplayReport(report, edit, paths, inputs, runs, pending)
             val runner = LiteralReplay(root, scratch, paths, offline.get(),
                 buildOutputs.get().map { File(it).canonicalFile.toPath() }.toSet() + setOf(output),
-                reachSite.orNull, rebuildTasks.get())
+                reachSite.orNull, rebuildTasks.get(), irBinding = initialRoute?.binding,
+                projectProperties = replayProjectProperties.get())
             runner.replay(edit, { replayInputs ->
                 inputs = replayInputs
                 val start = replayInputs.source.take(edit.startOffset)
@@ -122,7 +151,8 @@ abstract class LiteralReplayTask : DefaultTask() {
             val interrupted = Thread.interrupted()
             try {
                 val verdict = replayVerdict(edit, runs, stopped)
-                writeReplayReport(report, edit, paths, inputs, runs, verdict)
+                val route = initialRoute?.let { verifyIrReplay(it, runs, scratch) }
+                writeReplayReport(report, edit, paths, inputs, runs, verdict, route = route)
                 logger.lifecycle("komust: ${verdict.status}: ${verdict.reason}")
                 logger.lifecycle("komust: replay report → $report")
             } finally {

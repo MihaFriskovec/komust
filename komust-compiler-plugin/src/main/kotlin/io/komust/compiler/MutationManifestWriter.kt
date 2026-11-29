@@ -1,5 +1,6 @@
 package io.komust.compiler
 
+import org.jetbrains.kotlin.config.KotlinCompilerVersion
 import java.io.File
 import java.nio.file.Paths
 
@@ -44,6 +45,7 @@ internal object MutationManifestWriter {
         return buildString {
             append("{\n")
             append("  \"schemaVersion\": ").append(jsonString(SCHEMA_VERSION)).append(",\n")
+            append("  \"kotlinCompilerVersion\": ").append(jsonString(KotlinCompilerVersion.VERSION)).append(",\n")
             append("  \"mutants\": [")
             sorted.forEachIndexed { index, (mutant, relPath) ->
                 append(if (index == 0) "\n" else ",\n")
@@ -74,6 +76,9 @@ internal object MutationManifestWriter {
             field("startLine", mutant.line.toString()); append(", ")
             field("endLine", mutant.endLine.toString()); append(", ")
             field("column", mutant.column.toString()); append(", ")
+            field("startOffset", mutant.startOffset.toString()); append(", ")
+            field("endOffset", mutant.endOffset.toString()); append(", ")
+            field("token", jsonString(mutant.token)); append(", ")
             field("operator", jsonString(mutant.operator.slug)); append(", ")
             field("original", jsonString(original)); append(", ")
             field("mutated", jsonString(mutated)); append(", ")

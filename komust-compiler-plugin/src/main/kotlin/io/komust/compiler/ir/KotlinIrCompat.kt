@@ -308,6 +308,7 @@ internal object KotlinIrCompat {
                     }
                     rewrite(expression, token, replacement, AuthoredOperator.ARITHMETIC)
                 }
+                ">=" -> rewrite(expression, token, ">", AuthoredOperator.RELATIONAL)
                 ".." -> rewrite(expression, token, "..<", AuthoredOperator.RANGE)
                 "&&", "||" -> {
                     val replacement = if (token.text == "&&") "||" else "&&"
@@ -1154,6 +1155,7 @@ internal object KotlinIrCompat {
                     ordinal = ordinal,
                     binaryClassName = binaryClassName(enclosingClass(), file),
                     startOffset = original.startOffset,
+                    endOffset = original.endOffset,
                     endLine = enclosing?.endLine ?: line,
                     enclosingSymbol = enclosing?.name ?: fileName,
                 )
