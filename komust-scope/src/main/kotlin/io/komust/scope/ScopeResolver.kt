@@ -57,7 +57,7 @@ class ScopeResolver(private val config: ScopeConfig = ScopeConfig()) {
      *   empty git changeset is **not** an error — it returns [MutationScope.EMPTY].
      */
     fun resolve(dirInRepo: Path, spec: ScopeSpec): MutationScope =
-        resolveForSpec(repoRoot(dirInRepo), spec)
+        resolveForSpec(repositoryRoot(dirInRepo), spec)
 
     /**
      * Resolve the Mutation Scope for [spec] and write it to [scopeJson]
@@ -71,7 +71,7 @@ class ScopeResolver(private val config: ScopeConfig = ScopeConfig()) {
         spec: ScopeSpec,
         scopeJson: Path? = null,
     ): MutationScope {
-        val root = repoRoot(dirInRepo)
+        val root = repositoryRoot(dirInRepo)
         val scope = resolveForSpec(root, spec)
         ScopeJson.write(scope, scopeJson ?: root.resolve("build/komust/scope.json"))
         return scope
@@ -247,7 +247,7 @@ class ScopeResolver(private val config: ScopeConfig = ScopeConfig()) {
     // --- shared ----------------------------------------------------------
 
     /** Discover the work-tree root that owns [dirInRepo]. */
-    private fun repoRoot(dirInRepo: Path): Path {
+    fun repositoryRoot(dirInRepo: Path): Path {
         val topLevel = GitClient(dirInRepo, config.gitExecutable).run("rev-parse", "--show-toplevel")
         if (!topLevel.ok) {
             throw ScopeResolutionException(

@@ -3,14 +3,15 @@ package io.komust.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.options.Option
 import org.gradle.work.DisableCachingByDefault
-import java.nio.file.Files
 import java.io.File
+import java.nio.file.Files
 
 @DisableCachingByDefault(because = "A literal replay always runs fresh builds and tests")
 abstract class LiteralReplayTask : DefaultTask() {
@@ -19,6 +20,11 @@ abstract class LiteralReplayTask : DefaultTask() {
     @get:Internal abstract val buildOutputs: ListProperty<String>
     @get:Internal abstract val standalone: Property<Boolean>
     @get:Internal abstract val offline: Property<Boolean>
+    @get:Internal abstract val authoredCatalog: RegularFileProperty
+    @get:Internal abstract val authoredEditId: Property<String>
+
+    @Option(option = "edit", description = "Replay one identity from the mutationDiscover catalog.")
+    fun selectAuthoredEdit(value: String) = authoredEditId.set(value)
 
     @get:Internal abstract val testTasks: ListProperty<String>
 
@@ -68,7 +74,15 @@ abstract class LiteralReplayTask : DefaultTask() {
         if (paths.isEmpty() || paths.any { !it.matches(pathPattern) } || paths.size != paths.toSet().size) {
             throw GradleException("Literal replay requires distinct existing Gradle Test paths via --test-task or --test-tasks.")
         }
-        val edit = explicitEdit()
+        val id = authoredEditId.orNull
+        val edit = if (id == null) {
+            explicitEdit()
+        } else {
+            if (listOf(source, startOffset, endOffset, original, replacement).any { it.isPresent }) {
+                throw GradleException("--edit cannot be combined with explicit source edit options.")
+            }
+            readAuthoredReplayEdit(authoredCatalog.get().asFile.toPath(), id, root)
+        }
         val scratch = Files.createTempDirectory("komust-literal-replay-")
         val report = output.resolve("komust/replay.json")
         val runs = mutableListOf<ReplayRun>()
@@ -85,6 +99,7 @@ abstract class LiteralReplayTask : DefaultTask() {
                 val start = replayInputs.source.take(edit.startOffset)
                 val end = replayInputs.source.take(edit.endOffset)
                 logger.lifecycle("komust: literal replay ${paths.joinToString()} with fresh tasks, build-cache and verdict reuse off")
+                if (id != null) logger.lifecycle("komust: authored edit $id")
                 logger.lifecycle("komust: ${edit.path}:${location(start)}-${location(end)} [${edit.startOffset}, ${edit.endOffset})")
                 logger.lifecycle("komust: -${edit.original}\nkomust: +${edit.replacement}")
                 logger.lifecycle("komust: inputs SHA-256=${replayInputs.fingerprint}; wrapper=${replayInputs.wrapper}; offline=${offline.get()}")

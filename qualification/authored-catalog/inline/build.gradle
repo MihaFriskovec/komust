@@ -1,0 +1,29 @@
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '2.4.0' apply false
+}
+
+subprojects {
+    apply plugin: 'org.jetbrains.kotlin.jvm'
+    kotlin { jvmToolchain(21) }
+}
+
+['left', 'right'].each { name ->
+    project(":$name") {
+        dependencies { implementation project(':lib') }
+    }
+}
+
+project(':lib') {
+    dependencies {
+        testImplementation project(':left')
+        testImplementation project(':right')
+        testImplementation platform('org.junit:junit-bom:6.1.3')
+        testImplementation 'org.junit.jupiter:junit-jupiter'
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    }
+    tasks.named('test', Test) {
+        useJUnitPlatform()
+    testLogging.showStandardStreams = true
+        systemProperty 'qualification.literal', providers.gradleProperty('qualificationLiteral').getOrElse('')
+    }
+}

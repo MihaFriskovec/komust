@@ -58,6 +58,9 @@ internal class MutationScopeFilter private constructor(private val scope: Mutati
             .any { it.start <= endLine && startLine <= it.end }
     }
 
+    fun enclosesAuthoredChange(path: String, startLine: Int, endLine: Int): Boolean =
+        scope == null || scope.ranges(path).orEmpty().any { it.start <= endLine && startLine <= it.end }
+
     internal companion object {
 
         /**
