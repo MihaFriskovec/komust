@@ -21,3 +21,5 @@ The default frozen matrix admits the measured short-circuit AND → OR, the dele
 An IR candidate must have the recorded source fingerprint and the exact patch. The compiler version needs to match the qualified build, and the ordinary compilation’s manifest must bind the authored offsets to one activation ID and the expected JVM class. Test JVMs record the running class and code-source location at the guard. Komust compares original with inactive IR and the independent literal build with active IR in fresh executions. Missing evidence or disagreement sends the finding to literal replay and records the reason. Rerun the qualification before promoting another source construct or compiler version.
 
 `mutationReplay --qualified-ir` requests the same comparisons for a single explicit benchmark edit. See [literal replay](literal-replay.md) for source span options and [the authored catalog fixture](../qualification/authored-catalog/README.md) for the full reference matrix.
+
+The [compiler and upstream qualification report](kotlin-jvm-upstream-qualification.md) documents the pinned comparisons and reproduction commands.

@@ -1,0 +1,63 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import io.komust.gradle.KomustResolveScopeTask
+
+plugins {
+    id 'org.jetbrains.kotlin.jvm'
+    id 'io.komust'
+}
+
+def specimen = new JsonSlurper().parse(file('specimen.json'))
+
+kotlin { jvmToolchain(21) }
+tasks.withType(KomustResolveScopeTask).configureEach { allScope.set(true) }
+
+dependencies {
+    specimen.dependencies.each { implementation it }
+    if (specimen.name == 'spring') testRuntimeOnly 'org.hamcrest:hamcrest:3.0'
+    testImplementation 'io.komust:komust-compiler-plugin:0.1.0-SNAPSHOT'
+    testImplementation platform('org.junit:junit-bom:6.1.3')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+if (specimen.friendJar) {
+    tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+        def friends = configurations.compileClasspath
+            .filter { it.name.startsWith(specimen.friendJar) }
+        compilerOptions.freeCompilerArgs.add(friends.elements.map { elements ->
+            '-Xfriend-paths=' + elements.collect { it.asFile.absolutePath }.join(',')
+        })
+    }
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
+    reports.html.required = false
+    testLogging {
+        events 'failed', 'passed'
+        showStandardStreams = true
+    }
+}
+
+// Keep raw test reports before the replay task removes its isolated builds.
+gradle.taskGraph.afterTask { task, state ->
+    if (task.path == ':test' && !state.skipped) {
+        def capture = System.getProperty('komust.replay.capture')
+        def stage = capture ? new File(capture).name : 'ordinary'
+        def target = new File(System.getenv('KOMUST_QUALIFICATION_OUTPUT'), stage)
+        target.mkdirs()
+        copy {
+            from task.reports.junitXml.outputLocation
+            include '*.xml'
+            into target
+        }
+        new File(target, 'gradle.json').text = JsonOutput.prettyPrint(JsonOutput.toJson([
+            task: task.path,
+            testRoots: task.testClassesDirs.files*.absolutePath.sort(),
+            testJava: task.javaLauncher.get().metadata.javaRuntimeVersion,
+            sourceRoots: sourceSets.main.output.classesDirs.files*.absolutePath.sort(),
+            failure: state.failure?.message,
+        ]))
+    }
+}

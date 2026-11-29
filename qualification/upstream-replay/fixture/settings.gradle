@@ -1,0 +1,20 @@
+pluginManagement {
+    plugins {
+        id 'org.jetbrains.kotlin.jvm' version System.getenv('KOMUST_QUALIFICATION_KOTLIN')
+        id 'io.komust' version '0.1.0-SNAPSHOT'
+    }
+    repositories {
+        maven { url = uri(System.getenv('KOMUST_REPLAY_TEST_MAVEN')) }
+        gradlePluginPortal()
+        mavenCentral()
+    }
+}
+
+dependencyResolutionManagement {
+    repositories {
+        maven { url = uri(System.getenv('KOMUST_REPLAY_TEST_MAVEN')) }
+        mavenCentral()
+    }
+}
+
+rootProject.name = 'pinned-upstream-replay'
