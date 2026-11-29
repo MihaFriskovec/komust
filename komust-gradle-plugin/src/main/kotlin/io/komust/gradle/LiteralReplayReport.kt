@@ -24,6 +24,31 @@ internal data class ReplayVerdict(
 )
 
 internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exception?): ReplayVerdict {
+    val incomplete = runs.firstNotNullOfOrNull { run ->
+        run.rebuilds.filter { !it.completed || (it.module == edit.module && it.status == "NO_SOURCES") }
+            // An upstream failure can prevent several downstream tasks from running.
+            .minByOrNull { rebuild ->
+                when {
+                    rebuild.status == "NOT_RUN" -> 2
+                    rebuild.module != edit.module -> 1
+                    else -> 0
+                }
+            }
+            ?.let { run to it }
+    }
+    if (incomplete != null) {
+        val (run, rebuild) = incomplete
+        val diagnostic = if (run.stage == ReplayStage.LITERAL && rebuild.module == edit.module) {
+            compilerDiagnostic(run.log)?.takeIf { diagnostic -> diagnostic.contains("/${edit.path}:") }
+        } else null
+        if (diagnostic != null) {
+            return ReplayVerdict(ReplayStatus.INVALID, "The Kotlin compiler rejected the literal edit at ${edit.path}: $diagnostic")
+        }
+        val reason = "${run.stage.label} ${rebuild.module} (${rebuild.taskPath}): ${rebuild.reason}"
+        return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Required JVM recompilation was incomplete. $reason", cutoff = reason,
+            taskPath = rebuild.taskPath)
+    }
+
     if (stopped is ReplayBaselineException) {
         return ReplayVerdict(ReplayStatus.BASELINE_FAILED, stopped.message.orEmpty().substringBefore('\n'))
     }
@@ -115,6 +140,9 @@ internal fun writeReplayReport(
     val report = buildJsonObject {
         put("schemaVersion", 1)
         put("edit", buildJsonObject {
+            put("id", edit.authoredId ?: edit.witnessFingerprint())
+            put("module", edit.module)
+            put("declaration", edit.declaration)
             put("path", edit.path)
             put("startOffset", edit.startOffset)
             put("endOffset", edit.endOffset)
@@ -151,6 +179,20 @@ internal fun writeReplayReport(
                 put("wrapperExitCode", run.wrapperExitCode)
                 put("complete", run.observation.complete)
                 put("metadata", run.metadata)
+                put("rebuilds", buildJsonArray {
+                    run.rebuilds.forEach { rebuild -> add(buildJsonObject {
+                        put("module", rebuild.module)
+                        put("taskPath", rebuild.taskPath)
+                        put("status", rebuild.status)
+                        put("reason", rebuild.reason)
+                    }) }
+                })
+                put("tests", buildJsonArray {
+                    run.tests.filter { it.output.isNotBlank() }.forEach { test -> add(buildJsonObject {
+                        put("id", test.id)
+                        put("output", test.output)
+                    }) }
+                })
                 put("events", buildJsonArray {
                     run.observation.events.forEach { event -> add(buildJsonObject {
                         put("worker", event.worker)

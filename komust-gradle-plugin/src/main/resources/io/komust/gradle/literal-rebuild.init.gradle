@@ -1,0 +1,33 @@
+def buildTasks = System.getProperty('komust.replay.rebuildTasks').split(',').toList()
+def testTasks = System.getProperty('komust.replay.testTasks').split(',')
+def capture = new File(System.getProperty('komust.replay.capture'))
+
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    def compilations = buildTasks.withIndex().collect { path, index ->
+        def compilation = root.tasks.findByPath(path)
+        if (compilation == null) {
+            new File(capture, "rebuild-${index}.txt").text = 'MISSING\nThe required compilation task was not configured.'
+        }
+        compilation
+    }.findAll { it != null }
+
+    // Let each Kotlin compilation keep its ordinary Gradle dependencies and ordering.
+    testTasks.each { path -> root.tasks.findByPath(path)?.dependsOn(compilations) }
+}
+
+gradle.taskGraph.afterTask { task, state ->
+    def index = buildTasks.indexOf(task.path)
+    if (index < 0) return
+    def record
+    if (state.failure != null) {
+        record = "FAILED\n${state.failure.message}"
+    } else if (state.noSource) {
+        record = 'NO_SOURCES\nThe compilation had no Kotlin sources.'
+    } else if (state.skipped || !state.didWork) {
+        record = "SKIPPED\nThe required compilation did not rebuild outputs (${state.skipMessage ?: 'no work'})."
+    } else {
+        record = 'REBUILT'
+    }
+    new File(capture, "rebuild-${index}.txt").text = record
+}

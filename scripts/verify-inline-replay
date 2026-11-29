@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Verify a public Kotlin inline edit through the consumer's Gradle replay report."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "qualification/authored-catalog/inline"
+REPOSITORY = Path(os.getenv("KOMUST_INLINE_TEST_MAVEN", ROOT / "build/test-maven"))
+PUBLISH = [
+    f":{module}:publishAllPublicationsToTestMavenRepository"
+    for module in ("komust-compiler-plugin", "komust-scope", "komust-engine", "komust-gradle-plugin")
+]
+FLAGS = ["--no-daemon", "--console=plain", *sys.argv[1:]]
+
+
+def gradle(directory, *args):
+    return subprocess.run(
+        ["./gradlew", *args, *FLAGS], cwd=directory,
+        env={**os.environ, "KOMUST_INLINE_TEST_MAVEN": str(REPOSITORY)},
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+
+
+def prepare(directory):
+    shutil.copytree(FIXTURE, directory)
+    shutil.copy2(ROOT / "gradlew", directory)
+    shutil.copytree(ROOT / "gradle/wrapper", directory / "gradle/wrapper")
+    build = directory / "build.gradle"
+    build.write_text(build.read_text().replace(
+        "plugins {", "plugins {\n    id 'io.komust' version '0.1.0-SNAPSHOT' apply false", 1,
+    ).replace("project(':lib') {", "project(':lib') {\n    apply plugin: 'io.komust'", 1))
+    (directory / "gradle.properties").write_text(
+        "org.gradle.workers.max=2\nkotlin.compiler.execution.strategy=in-process\n"
+    )
+    source = "lib/src/main/kotlin/decl/Boundary.kt"
+    offset = (directory / source).read_text().index(">=")
+    return {"path": source, "startOffset": offset, "endOffset": offset + 2, "original": ">=", "replacement": ">"}
+
+
+def replay(directory, edit):
+    result = gradle(
+        directory, ":lib:mutationReplay", "--test-task", ":lib:test", "--source", edit["path"],
+        "--start-offset", str(edit["startOffset"]), "--end-offset", str(edit["endOffset"]),
+        "--original", edit["original"], "--replacement", edit["replacement"],
+    )
+    report_file = directory / "build/komust/replay.json"
+    assert report_file.is_file(), result.stdout
+    return result, json.loads(report_file.read_text())
+
+
+def check_replay(report, edit):
+    assert report["verdict"]["status"] == "KILLED", report
+    assert re.fullmatch(r"[a-f0-9]{64}", report["edit"]["id"]), report
+    assert report["edit"]["module"] == ":lib", report
+    assert all(report["edit"][key] == value for key, value in edit.items()), report
+    expected = {"ORIGINAL": "true", "LITERAL": "false", "CONFIRMATION": "false", "RESTORED": "true"}
+    assert set(run["stage"] for run in report["runs"]) == set(expected), report
+    class_digests = {}
+    for run in report["runs"]:
+        assert run["taskPath"] == ":lib:test", run
+        failures = [event for event in run["events"] if event["outcome"] == "FAILED"]
+        literal = expected[run["stage"]] == "false"
+        assert [event["displayName"] for event in failures] == (["equality()"] if literal else []), run
+        rows = witnesses("\n".join(test["output"] for test in run["tests"]))
+        observed = assert_pair(rows, expected[run["stage"]], expected[run["stage"]])
+        for _, caller, _, artifact, _, _ in rows:
+            module = caller.removesuffix("Kt").lower()
+            assert f"/{module}/build/" in artifact and f"/{run['stage'].lower()}/project/" in artifact, artifact
+        class_digests[run["stage"]] = observed
+        assert {entry["module"] for entry in run["rebuilds"] if entry["status"] == "REBUILT"} == {
+            ":lib", ":left", ":right",
+        }, run
+    assert class_digests["ORIGINAL"] == class_digests["RESTORED"], class_digests
+    assert class_digests["LITERAL"] == class_digests["CONFIRMATION"], class_digests
+    assert all(class_digests["ORIGINAL"][caller] != class_digests["LITERAL"][caller] for caller in ("LeftKt", "RightKt")), class_digests
+
+
+def witnesses(output):
+    return re.findall(r"OBS caller ([456]) (\w+) (true|false) (\S+) ([a-f0-9]{64}) (\d+)", output)
+
+
+def assert_pair(rows, expected_left, expected_right):
+    expected = {
+        ("4", "LeftKt"): "false", ("4", "RightKt"): "false",
+        ("5", "LeftKt"): expected_left, ("5", "RightKt"): expected_right,
+        ("6", "LeftKt"): "true", ("6", "RightKt"): "true",
+    }
+    assert {(n, caller) for n, caller, *_ in rows} == expected.keys(), rows
+    assert len({row[-1] for row in rows}) == 1, rows
+    assert all(value == expected[n, caller] for n, caller, value, *_ in rows), rows
+    return {caller: digest for _, caller, _, _, digest, _ in rows}
+
+
+def control_output(directory, result, failures):
+    xml = directory / "lib/build/test-results/test/TEST-probe.PairTest.xml"
+    assert xml.is_file(), result.stdout
+    suite = ET.parse(xml).getroot()
+    names = {case.get("name") for case in suite.findall("testcase") if case.find("failure") is not None}
+    assert names == failures and bool(result.returncode) == bool(failures), (names, result.stdout)
+    return "\n".join(node.text or "" for node in suite.iter("system-out"))
+
+
+def verify_warm(directory, edit):
+    baseline = gradle(directory, ":lib:test")
+    original = assert_pair(witnesses(control_output(directory, baseline, set())), "true", "true")
+    jars = {caller: directory / f"{caller}/build/libs/{caller}.jar" for caller in ("left", "right")}
+    fingerprints = {caller: hashlib.sha256(jar.read_bytes()).hexdigest() for caller, jar in jars.items()}
+    result, report = replay(directory, edit)
+    assert result.returncode == 0, result.stdout
+    check_replay(report, edit)
+    assert fingerprints == {caller: hashlib.sha256(jar.read_bytes()).hexdigest() for caller, jar in jars.items()}
+    print("Precompiled caller outputs verified", flush=True)
+    return original, jars
+
+
+def verify_partial(directory, edit):
+    build = directory / "build.gradle"
+    original = build.read_text()
+    try:
+        build.write_text(original + '''
+project(':right') {
+    tasks.named('compileKotlin') {
+        onlyIf("the fixture simulates a consumer rebuild failure") {
+            rootProject.file('lib/src/main/kotlin/decl/Boundary.kt').text.contains('n >= min')
+        }
+    }
+}
+''')
+        _, report = replay(directory, edit)
+        assert report["verdict"]["status"] == "INCONCLUSIVE", report
+        assert report["verdict"]["taskPath"] == ":right:compileKotlin", report
+        literal = next(run for run in report["runs"] if run["stage"] == "LITERAL")
+        affected = next(entry for entry in literal["rebuilds"] if entry["module"] == ":right")
+        assert affected["status"] == "SKIPPED" and affected["reason"], affected
+        print("Skipped downstream compilation produced an incomplete comparison", flush=True)
+    finally:
+        build.write_text(original)
+
+
+def verify_mixed(directory, edit, right_jar, original):
+    build = directory / "build.gradle"
+    original_build = build.read_text()
+    source = directory / edit["path"]
+    original_source = source.read_text()
+    stale = directory / "right-original.jar"
+    shutil.copy2(right_jar, stale)
+    try:
+        source.write_text(original_source.replace("n >= min", "n > min"))
+        build.write_text(original_build + '''
+project(':lib') {
+    tasks.named('test', Test) {
+        classpath = rootProject.files('right-original.jar') + classpath
+    }
+}
+''')
+        result = gradle(directory, ":lib:test", "--rerun-tasks")
+        rows = witnesses(control_output(directory, result, {"callersAgree()", "equality()"}))
+        mixed = assert_pair(rows, "false", "true")
+        assert all(artifact.endswith("/right-original.jar") for _, caller, _, artifact, _, _ in rows if caller == "RightKt")
+        assert mixed["RightKt"] == original["RightKt"] and mixed["LeftKt"] != original["LeftKt"], mixed
+        print("Mixed loaded artifacts exposed one stale inline caller", flush=True)
+    finally:
+        source.write_text(original_source)
+        build.write_text(original_build)
+        stale.unlink()
+
+
+def verify_stock(directory, original):
+    build = directory / "build.gradle"
+    build.write_text("import groovy.json.JsonSlurper\n" + build.read_text() + '''
+project(':lib') {
+    dependencies { testImplementation 'io.komust:komust-compiler-plugin:0.1.0-SNAPSHOT' }
+    tasks.named('komustResolveScope') { allScope.set(true) }
+    tasks.named('test', Test) {
+        dependsOn 'compileKomustKotlin'
+        classpath = files(layout.buildDirectory.dir('komust/classes/main')) + (classpath - sourceSets.main.output)
+        doFirst {
+            def manifest = new JsonSlurper().parse(layout.buildDirectory.file('komust/mutants-main.json').get().asFile)
+            def selected = manifest.mutants.findAll { it.id.contains('REL_GE_TO_GT') && it.enclosingSymbol == 'qualifies' }
+            assert selected.size() == 1 : manifest
+            systemProperty 'qualification.stockMutation', selected[0].id
+        }
+    }
+}
+''')
+    result = gradle(directory, ":lib:test", "--rerun-tasks")
+    output = control_output(directory, result, set())
+    rows = witnesses(output)
+    assert "OBS active " in output and "REL_GE_TO_GT" in output and "/komust/classes/main/" in output, output
+    assert assert_pair(rows, "true", "true") == original, rows
+    print("Stock activation left both ordinary compiled inline callers unchanged", flush=True)
+
+
+def main():
+    if "KOMUST_INLINE_TEST_MAVEN" not in os.environ:
+        result = gradle(ROOT, *PUBLISH)
+        print(result.stdout, flush=True)
+        result.check_returncode()
+    with tempfile.TemporaryDirectory(prefix="komust-inline-replay-") as scratch:
+        directory = Path(scratch) / "fixture"
+        edit = prepare(directory)
+        result, report = replay(directory, edit)
+        assert result.returncode == 0, result.stdout
+        check_replay(report, edit)
+        print("Clean three-module replay verified", flush=True)
+        original, jars = verify_warm(directory, edit)
+        verify_partial(directory, edit)
+        verify_mixed(directory, edit, jars["right"], original)
+        verify_stock(directory, original)
+
+
+if __name__ == "__main__":
+    main()

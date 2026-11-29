@@ -18,7 +18,7 @@ In a standalone Kotlin/JVM build that applies `io.komust`, use its own wrapper. 
   --original 'a * b' --replacement 'a / b'
 ```
 
-For a standalone build with several projects, pass the fully qualified test task paths in order. The suites use their configured classpaths, JVM properties, resources, filters and lifecycle.
+For a standalone build with several projects, invoke replay on the project that owns the edited source and pass the fully qualified test task paths in order. The suites use their configured classpaths, JVM properties, resources, filters and lifecycle.
 
 ```bash
 ./gradlew :app:mutationReplay --test-tasks :app:test,:app:integrationTest,:client:test \
@@ -43,6 +43,12 @@ The checked-in comparator fixture uses `--reach-site` with independently qualifi
 For this fixture, the observer makes `komust.replay.eventDirectory`, `komust.replay.reachSite` and `komust.replay.reachEdit` available to the test JVM. The witness verifies the edit identifier against its frozen mapping. The identifier is a SHA-256 digest of path, start offset, end offset, original text and replacement, in UTF-8 with NUL separators. The witness writes `reach-<pid>.tsv` with Base64-encoded fields. Plan boundary records contain `READY` or `DONE`, the site, and the edit digest. A `VISIT` record adds the active JUnit event ID, loaded caller artifact and observed operand to those fields.
 
 Run all eleven checked-in comparator cases with `./scripts/verify-consumer-replay`.
+
+## Public inline declarations
+
+In a multi-project build, replay includes the owning project's ordinary Kotlin JVM main compilation and the main compilations of downstream Kotlin JVM projects connected by declared project compile dependencies. Each runs against the isolated stage inputs. The report records their paths and outcomes. If a required project cannot rebuild, the comparison reports the affected module and reason. The report keeps one edit at its authored source span and associates the observed test output with that edit.
+
+Run `./scripts/verify-inline-replay` for the three-module public inline example. It checks both callers in one JUnit JVM, records the code source and class digest of each loaded caller, and verifies clean and precompiled builds. The mixed control loads an original right caller alongside the edited left caller. The stock IR control activates the compiler switch in the woven library while the consumers load ordinary caller artifacts.
 
 ## Arithmetic observations asserted by the command
 

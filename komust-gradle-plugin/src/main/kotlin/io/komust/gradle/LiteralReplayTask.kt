@@ -18,6 +18,8 @@ abstract class LiteralReplayTask : DefaultTask() {
     @get:Internal abstract val rootDirectory: DirectoryProperty
     @get:Internal abstract val buildOutput: DirectoryProperty
     @get:Internal abstract val buildOutputs: ListProperty<String>
+    @get:Internal abstract val ownerModule: Property<String>
+    @get:Internal abstract val rebuildTasks: ListProperty<String>
     @get:Internal abstract val standalone: Property<Boolean>
     @get:Internal abstract val offline: Property<Boolean>
     @get:Internal abstract val authoredCatalog: RegularFileProperty
@@ -99,7 +101,8 @@ abstract class LiteralReplayTask : DefaultTask() {
                 cutoff = "The original test tasks have not finished.")
             writeReplayReport(report, edit, paths, inputs, runs, pending)
             val runner = LiteralReplay(root, scratch, paths, offline.get(),
-                buildOutputs.get().map { File(it).canonicalFile.toPath() }.toSet() + setOf(output), reachSite.orNull, reuse)
+                buildOutputs.get().map { File(it).canonicalFile.toPath() }.toSet() + setOf(output),
+                reachSite.orNull, rebuildTasks.get(), reuse)
             result = runner.replay(edit, { replayInputs ->
                 inputs = replayInputs
                 val start = replayInputs.source.take(edit.startOffset)
@@ -151,7 +154,7 @@ abstract class LiteralReplayTask : DefaultTask() {
             parseOffset(startOffset, "start-offset"),
             parseOffset(endOffset, "end-offset"),
             required(original, "original"),
-            required(replacement, "replacement"),
+            required(replacement, "replacement"), module = ownerModule.get(),
         )
 
     private fun logTests(run: ReplayRun) {
