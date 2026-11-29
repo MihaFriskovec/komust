@@ -59,9 +59,20 @@ gradle.projectsEvaluated {
                 throw new GradleException("Unverified file facade or multifile part ${mutant.binaryClassName}; expected ${expectedClass}.")
             }
             def classes = compilation.destinationDirectory.get().asFile.canonicalFile
-            def classFile = new File(classes, expectedClass.replace('.', '/') + '.class')
-            if (!classFile.file) {
+            def resource = expectedClass.replace('.', '/') + '.class'
+            def classFile = new File(classes, resource).canonicalFile
+            if (!classFile.file || !containsGuard(classFile.bytes, mutant.id)) {
                 throw new GradleException("IR JVM class ${expectedClass} is missing from the ordinary compilation.")
+            }
+            def shadows = test.classpath.files.any { candidate ->
+                def entry = candidate.canonicalFile
+                if (entry == classes) return false
+                if (entry.directory) return new File(entry, resource).isFile()
+                if (!entry.file || !entry.name.endsWith('.jar')) return false
+                new ZipFile(entry).withCloseable { zip -> zip.getEntry(resource) != null }
+            }
+            if (shadows) {
+                throw new GradleException("Unverified JVM binding: more than one participating artifact provides ${expectedClass}.")
             }
             def projectRoot = root.rootDir.canonicalFile.toPath()
             def duplicate = test.classpath.files.find { candidate ->

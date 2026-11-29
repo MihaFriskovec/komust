@@ -134,7 +134,8 @@ internal fun verifyIrReplay(
         val actual = runs.filter { it.stage == ir }
         val log = scratch.resolve(ir.label).resolve("gradle.log")
         val rejection = if (Files.isRegularFile(log)) Files.readAllLines(log).firstOrNull {
-            "Duplicate IR activation ID" in it || "authored span" in it || "Unverified file facade" in it || "Unqualified Kotlin compiler" in it
+            "Duplicate IR activation ID" in it || "authored span" in it || "Unverified file facade" in it ||
+                "Unverified JVM binding" in it || "Unqualified Kotlin compiler" in it
         } else null
         if (rejection != null) return ReplayRoute(null, rejection.trim().removePrefix("> "))
         if (actual.isEmpty() || actual.any { !it.observation.complete } ||
