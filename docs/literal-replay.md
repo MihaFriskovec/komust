@@ -18,9 +18,31 @@ In a standalone Kotlin/JVM build that applies `io.komust`, use its own wrapper. 
   --original 'a * b' --replacement 'a / b'
 ```
 
-Source paths are relative to the consumer Gradle root. Offsets are zero-based UTF-16 positions with an exclusive end. The current text must exactly match the specified original. The task runs the selected `Test` task on the original, on a copy with the one edit, then on a fresh copy of the original inputs. Each wrapper run uses `--rerun-tasks --no-build-cache --no-daemon` and disables configuration cache. The task never consults the mutation verdict cache. The outer invocation's `--offline` flag is propagated.
+For a standalone build with several projects, pass the fully qualified test task paths in order. The suites use their configured classpaths, JVM properties, resources, filters and lifecycle.
 
-This entry point supports a single module and one existing Gradle `Test` task per invocation. The build must work from a temporary copy without Git metadata, symlinks or included builds. Declared task outputs must stay within the copied project, and build scripts and tests must use project-relative paths for any writes they perform themselves. Test observations come from the selected task's Gradle JUnit XML, using class and test-case names. The comparison stops when the original or restored run is broken or has no passing tests. A completed comparison can contain a failing literal test, identified explicitly in the output.
+```bash
+./gradlew :app:mutationReplay --test-tasks :app:test,:app:integrationTest,:client:test \
+  --source app/src/main/kotlin/sample/Counter.kt --start-offset 120 --end-offset 122 \
+  --original '>=' --replacement '>'
+```
+
+Source paths are relative to the Gradle root. Offsets use zero-based UTF-16 indices and an exclusive end. The current text must match the specified original. Komust runs the declared tasks against fresh copies of the original and edited build. It independently repeats eligible literal findings and rechecks the original. The wrapper forces task execution, uses fresh test JVMs, turns off build and configuration caches, and propagates the outer `--offline` flag. If a declared task fails, Gradle can still execute the other independent declared tasks and report their evidence.
+
+The consumer build must run from a temporary copy without Git metadata, symlinks or included builds. Declared task outputs must stay within the copied project. The JUnit Platform observer is appended to the selected test runtime classpath and writes events from the consumer's actual test JVMs. The comparison stops before editing if the original fails or any requested test task executes no passing leaves.
+
+## Auditing a verdict
+
+`build/komust/replay.json` in the root project records the requested edit, input digest, toolchain hints, declared paths, stage runs and verdict. It uses its own integer `schemaVersion` and is produced by `mutationReplay`. Each JUnit Platform event has an owning task and worker, unique ID, kind and outcome. Failures and aborts include their exception signature. The event's `artifact` gives the test class code source when available. A qualified expression witness also records its production caller's loaded artifact. Failure attribution points to the actual leaf or lifecycle container, including a class failure after successful test methods.
+
+A reproducible failure at an eligible event can establish `KILLED`. `SURVIVED` requires exact reach in both complete literal executions. `UNCOVERED` requires a complete witness proving zero visits. An abort, unknown reach, divergent opportunities or a cutoff can leave the verdict `INCONCLUSIVE`. A Kotlin compilation error in the edited build is reported as `INVALID`. A test framework without compatible execution events is `UNSUPPORTED`. A red or empty original is `BASELINE_FAILED`. The report retains captured events when a run stops, and the verdict has a separate nullable `cutoff` field.
+
+### Exact reach witness
+
+The checked-in comparator fixture uses `--reach-site` with independently qualified probes. Before enabling a witness, verify that its marker is evaluated exactly when the edited expression is evaluated, including short-circuit paths. Zero visits require a ready and done record from every observed test plan. A source line hit alone leaves the report's visit count null.
+
+For this fixture, the observer makes `komust.replay.eventDirectory`, `komust.replay.reachSite` and `komust.replay.reachEdit` available to the test JVM. The witness verifies the edit identifier against its frozen mapping. The identifier is a SHA-256 digest of path, start offset, end offset, original text and replacement, in UTF-8 with NUL separators. The witness writes `reach-<pid>.tsv` with Base64-encoded fields. Plan boundary records contain `READY` or `DONE`, the site, and the edit digest. A `VISIT` record adds the active JUnit event ID, loaded caller artifact and observed operand to those fields.
+
+Run all eleven checked-in comparator cases with `./scripts/verify-consumer-replay`.
 
 ## Arithmetic observations asserted by the command
 

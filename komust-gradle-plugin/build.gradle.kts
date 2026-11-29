@@ -11,6 +11,20 @@ val publicPluginId = PublicIdentity.named(
     providers.gradleProperty("komustPublicIdentity").getOrElse("preferred"),
 ).pluginId
 
+// Keep the test listener isolated from the Gradle plugin's own classloader.
+val replayListener = sourceSets.create("replayListener")
+val replayListenerJar = tasks.register<Jar>("replayListenerJar") {
+    archiveFileName.set("replay-listener.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("replay-listener"))
+    from(replayListener.output)
+}
+tasks.named<JavaCompile>(replayListener.compileJavaTaskName) {
+    options.release.set(17)
+}
+tasks.processResources {
+    from(replayListenerJar)
+}
+
 dependencies {
     // The thin adapter invokes the scope resolver in-process (ADR-0005 §1) to
     // produce scope.json before the mutation compilation runs.
@@ -21,6 +35,10 @@ dependencies {
     // consumer build's own Kotlin plugin at apply time; never bundled
     // (ADR-0005 §3), so `compileOnly`.
     compileOnly(libs.kotlin.gradle.plugin)
+
+    implementation(libs.kotlinx.serialization.json)
+    add(replayListener.compileOnlyConfigurationName, platform(libs.junit.bom))
+    add(replayListener.compileOnlyConfigurationName, libs.junit.platform.launcher)
 
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)

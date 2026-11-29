@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Verify the authored edits against the existing test tasks from experiment 5."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "qualification/consumer-replay"
+PUBLISH = [
+    f":{module}:publishAllPublicationsToTestMavenRepository"
+    for module in ("komust-compiler-plugin", "komust-scope", "komust-engine", "komust-gradle-plugin")
+]
+FLAGS = ["--no-daemon", "--console=plain", *sys.argv[1:]]
+EXPECTED = dict(
+    direct="KILLED",
+    javaSite="KILLED",
+    resource="KILLED",
+    dynamic="KILLED",
+    integration="KILLED",
+    configured="KILLED",
+    teardown="KILLED",
+    tagged="SURVIVED",
+    aborting="INCONCLUSIVE",
+    gated="UNCOVERED",
+    survivor="SURVIVED",
+)
+
+
+def gradle(project, arguments):
+    environment = {
+        **os.environ,
+        "KOMUST_REPLAY_TEST_MAVEN": str(ROOT / "build/test-maven"),
+    }
+    return subprocess.run(
+        ["./gradlew", *arguments, *FLAGS], cwd=project, env=environment,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+
+def replay(project, site, *, witness=None, replacement='>'):
+    source = next(
+        path for path in (project / "app/src/main/kotlin").rglob("*.kt")
+        if f"fun {site}(" in path.read_text()
+    )
+    offset = source.read_text().index(">=")
+    result = gradle(project, [
+        ":app:mutationReplay", "--test-tasks", ":app:test,:app:integrationTest",
+        "--source", str(source.relative_to(project)), "--start-offset", str(offset),
+        "--end-offset", str(offset + 2), "--original", ">=", "--replacement", replacement,
+        "--reach-site", witness or site,
+    ])
+    report = project / "build/komust/replay.json"
+    assert report.is_file(), result.stdout
+    return result.returncode, json.loads(report.read_text())
+
+
+def verify(project, sites):
+    for site in sites:
+        code, report = replay(project, site)
+        assert code == 0, report
+        assert report["verdict"]["status"] == EXPECTED[site], report
+        baseline = [run for run in report["runs"] if run["stage"] == "ORIGINAL"]
+        assert [run["taskPath"] for run in baseline] == [":app:test", ":app:integrationTest"], baseline
+        for run, leaves in zip(baseline, [15, 1], strict=True):
+            assert sum(
+                event["kind"] == "TEST" and event["outcome"] == "PASSED"
+                for event in run["events"]
+            ) == leaves, run
+        assert all("excludedBoundary" not in event["id"] for event in baseline[0]["events"]), baseline
+        assert any(
+            "disabledBoundary" in event["id"] and event["outcome"] == "SKIPPED"
+            for event in baseline[0]["events"]
+        ), baseline
+        literal = [run for run in report["runs"] if run["stage"] == "LITERAL"]
+        if site in ("integration", "configured", "teardown", "dynamic"):
+            failures = [
+                (run["taskPath"], event) for run in literal
+                for event in run["events"] if event["outcome"] == "FAILED"
+            ]
+            if site == "integration":
+                assert any(path == ":app:integrationTest" and "integrationBoundary" in e["id"]
+                           for path, e in failures), failures
+            if site == "configured":
+                assert any("propertyBoundary" in e["id"] and "configured equality" in e["failure"]
+                           for _, e in failures), failures
+            if site == "teardown":
+                assert any(e["kind"] == "CONTAINER" and "LifecycleTest" in e["id"]
+                           and "after-all equality" in e["failure"] for _, e in failures), failures
+                assert any(e["outcome"] == "PASSED" and "body()" in e["id"]
+                           for e in literal[0]["events"]), literal[0]
+            if site == "dynamic":
+                children = [e for e in literal[0]["events"] if "[dynamic-test:" in e["id"]]
+                assert {e["outcome"] for e in children} == {"PASSED", "FAILED"}, children
+        if site == "aborting":
+            assert any(e["outcome"] == "ABORTED" and "abortAtBoundary" in e["id"]
+                       for e in literal[0]["events"]), literal[0]
+        if site == "gated":
+            assert all(r["reach"]["visits"] == 0 for r in literal), literal
+        if site in ("tagged", "survivor"):
+            assert any(r["reach"]["visits"] > 0 for r in literal), literal
+            assert any(r["stage"] == "CONFIRMATION" for r in report["runs"]), report
+        observed = [visit for run in literal for visit in run["reach"]["observations"]]
+        if site != "gated":
+            assert all(visit["eventId"] and "/classes/kotlin/main/" in visit["artifact"] for visit in observed), observed
+            assert observed, literal
+        print(f"{site}: {report['verdict']['status']}", flush=True)
+
+
+def prepare(project):
+    shutil.copytree(FIXTURE, project)
+    shutil.copy2(ROOT / "gradlew", project)
+    shutil.copytree(ROOT / "gradle/wrapper", project / "gradle/wrapper")
+    return project
+
+
+def verify_controls(project):
+    code, report = replay(project, "survivor", witness="gated")
+    assert code == 0 and report["verdict"]["status"] == "INCONCLUSIVE", report
+    assert all(run["reach"]["visits"] is None for run in report["runs"]), report
+
+    code, report = replay(project, "direct", replacement=">>>")
+    assert code == 0 and report["verdict"]["status"] == "INVALID", report
+
+    shutil.copyfile(
+        project / "app/src/broken/kotlin/suite/RedSetupTest.kt",
+        project / "app/src/test/kotlin/suite/RedSetupTest.kt",
+    )
+    code, report = replay(project, "direct")
+    assert code != 0 and report["verdict"]["status"] == "BASELINE_FAILED", report
+    assert report["runs"] and all(run["stage"] == "ORIGINAL" for run in report["runs"]), report
+    assert any(
+        event["kind"] == "CONTAINER" and event["outcome"] == "FAILED" and "fixture setup failed" in event["failure"]
+        for run in report["runs"] for event in run["events"]
+    ), report
+    print("wrong witness, invalid edit and red baseline controls passed", flush=True)
+
+
+def main():
+    result = gradle(ROOT, PUBLISH)
+    print(result.stdout, flush=True)
+    result.check_returncode()
+    with tempfile.TemporaryDirectory(prefix="komust-consumer-replay-") as directory:
+        root = Path(directory)
+        selection = os.getenv("KOMUST_CONSUMER_REPLAY_SITES")
+        sites = selection.split(",") if selection else EXPECTED
+        jobs = int(os.getenv("KOMUST_CONSUMER_REPLAY_JOBS", "1"))
+        with ThreadPoolExecutor(max_workers=jobs) as workers:
+            checks = [workers.submit(verify, prepare(root / site), [site]) for site in sites]
+            if not selection:
+                checks.append(workers.submit(verify_controls, prepare(root / "controls")))
+            for check in checks:
+                check.result()
+
+
+if __name__ == "__main__":
+    main()

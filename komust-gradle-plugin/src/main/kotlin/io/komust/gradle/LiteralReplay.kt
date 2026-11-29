@@ -22,6 +22,12 @@ internal data class ReplayEdit(
     val original: String,
     val replacement: String,
 ) {
+    // An external witness must identify both the expression and this exact patch.
+    fun witnessFingerprint(): String =
+        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(
+            listOf(path, startOffset, endOffset, original, replacement).joinToString("\u0000").toByteArray(),
+        ))
+
     fun applyTo(source: String): String {
         if (startOffset !in 0..source.length || endOffset !in startOffset..source.length ||
             source.substring(startOffset, endOffset) != original
@@ -38,6 +44,7 @@ internal data class ReplayEdit(
 internal enum class ReplayStage(val label: String) {
     ORIGINAL("original"),
     LITERAL("literal"),
+    CONFIRMATION("confirmation"),
     RESTORED("restored"),
 }
 
@@ -52,31 +59,41 @@ internal data class ReplayTest(
 
 internal data class ReplayRun(
     val stage: ReplayStage,
+    val taskPath: String,
     val projectDirectory: Path,
     val exitCode: Int,
+    val wrapperExitCode: Int,
     val tests: List<ReplayTest>,
     val metadata: String,
     val log: Path,
+    val observation: ReplayObservation,
 ) {
     fun requireHealthyBaseline() {
         val reason = when {
             exitCode != 0 -> "Gradle exited with $exitCode"
-            tests.any { it.outcome == ReplayTestOutcome.FAILED } -> "the task reported a test failure"
-            tests.none { it.outcome == ReplayTestOutcome.PASSED } -> "no passing tests executed (empty or entirely skipped suite)"
+            tests.any { it.outcome == ReplayTestOutcome.FAILED } ||
+                observation.events.any { it.outcome == "FAILED" } -> "the task reported a test failure"
+            tests.none { it.outcome == ReplayTestOutcome.PASSED } &&
+                observation.events.none { it.kind == "TEST" && it.outcome == "PASSED" } ->
+                "no passing tests executed (empty or entirely skipped suite)"
             else -> return
         }
-        throw GradleException("Replay stopped: ${stage.label} baseline is unhealthy: $reason.\n${Files.readString(log)}")
+        throw ReplayBaselineException("Replay stopped: ${stage.label} baseline is unhealthy: $reason " +
+            "($taskPath).\n${Files.readString(log)}")
     }
 }
+
+internal class ReplayBaselineException(message: String) : GradleException(message)
 
 internal data class ReplayInputs(val source: String, val fingerprint: String, val wrapper: String)
 
 internal class LiteralReplay(
     private val projectRoot: Path,
     private val scratchRoot: Path,
-    private val testTask: String,
+    private val testTasks: List<String>,
     private val offline: Boolean,
-    private val buildOutput: Path = projectRoot.resolve("build"),
+    private val buildOutputs: Set<Path> = setOf(projectRoot.resolve("build")),
+    private val reachSite: String? = null,
 ) {
     fun replay(
         edit: ReplayEdit,
@@ -84,7 +101,10 @@ internal class LiteralReplay(
         observe: (ReplayRun) -> Unit = {},
     ): List<ReplayRun> {
         val snapshot = scratchRoot.resolve("inputs")
-        copyTree(projectRoot, snapshot, setOf(buildOutput) + PRIVATE_ROOT_DIRS.map(projectRoot::resolve))
+        require(buildOutputs.all { it != projectRoot && it.startsWith(projectRoot) }) {
+            "Literal replay requires Gradle build directories inside the consumer project."
+        }
+        copyTree(projectRoot, snapshot, buildOutputs, excludeBuildState = true)
         val wrapper = snapshot.resolve("gradlew")
         if (!Files.isRegularFile(wrapper) || !Files.isExecutable(wrapper)) {
             throw GradleException("Literal replay requires an executable consumer wrapper at ${projectRoot.resolve("gradlew")}.")
@@ -104,61 +124,99 @@ internal class LiteralReplay(
 
         val initScript = scratchRoot.resolve("capture.gradle")
         javaClass.getResourceAsStream("literal-replay.init.gradle")!!.use { Files.copy(it, initScript) }
+        val listener = scratchRoot.resolve("replay-listener.jar")
+        javaClass.getResourceAsStream("/replay-listener.jar")!!.use { Files.copy(it, listener) }
 
-        return ReplayStage.entries.map { stage ->
+        val runs = mutableListOf<ReplayRun>()
+        for (stage in ReplayStage.entries) {
+            if (stage == ReplayStage.CONFIRMATION && !needsConfirmation(runs)) continue
             val stageRoot = scratchRoot.resolve(stage.label)
             val project = stageRoot.resolve("project")
             copyTree(snapshot, project)
-            if (stage == ReplayStage.LITERAL) {
+            if (stage == ReplayStage.LITERAL || stage == ReplayStage.CONFIRMATION) {
                 Files.writeString(project.resolve(snapshot.relativize(source)), replacement)
             }
-            val run = runTest(stage, stageRoot, project, initScript)
-            observe(run)
-            if (stage != ReplayStage.LITERAL) run.requireHealthyBaseline()
-            run
+            runTests(stage, stageRoot, project, initScript, listener, edit.witnessFingerprint()) { run ->
+                runs.add(run)
+                observe(run)
+            }
+            if (stage == ReplayStage.ORIGINAL || stage == ReplayStage.RESTORED) {
+                val baseline = runs.filter { it.stage == stage }
+                val failed = baseline.firstOrNull { it.exitCode != 0 || it.observation.events.any { event -> event.outcome == "FAILED" } }
+                if (failed != null) failed.requireHealthyBaseline()
+                baseline.forEach(ReplayRun::requireHealthyBaseline)
+            }
         }
+        return runs
     }
 
-    private fun runTest(stage: ReplayStage, stageRoot: Path, project: Path, initScript: Path): ReplayRun {
-        val xml = stageRoot.resolve("junit-xml")
-        val metadata = stageRoot.resolve("metadata.txt")
+    private fun needsConfirmation(runs: List<ReplayRun>): Boolean =
+        runs.filter { it.stage == ReplayStage.LITERAL }.any { run ->
+            run.observation.events.any { it.outcome == "FAILED" } ||
+                run.observation.reach.visits?.let { it > 0 } == true
+        }
+
+    private fun runTests(
+        stage: ReplayStage,
+        stageRoot: Path,
+        project: Path,
+        initScript: Path,
+        listener: Path,
+        witnessFingerprint: String,
+        observe: (ReplayRun) -> Unit,
+    ) {
+        val captures = testTasks.indices.map { Files.createDirectory(stageRoot.resolve("task-$it")) }
         val output = stageRoot.resolve("gradle.log")
         val command = buildList {
             add("./gradlew")
             addAll(listOf("--rerun-tasks", "--no-build-cache", "--no-configuration-cache", "--no-daemon", "--console=plain"))
+            addAll(listOf("--continue", "--init-script", initScript.toString()))
             if (offline) add("--offline")
-            addAll(listOf("--init-script", initScript.toString()))
-            add("-Dkomust.replay.testTask=$testTask")
-            add("-Dkomust.replay.junitXml=$xml")
-            add("-Dkomust.replay.metadata=$metadata")
-            add(testTask)
+            add("-Dkomust.replay.testTasks=${testTasks.joinToString(",")}")
+            add("-Dkomust.replay.capture=$stageRoot")
+            add("-Dkomust.replay.listener=$listener")
+            if (reachSite != null) {
+                add("-Dkomust.replay.reachSite=$reachSite")
+                add("-Dkomust.replay.reachEdit=$witnessFingerprint")
+            }
+            addAll(testTasks)
         }
-        val process = ProcessBuilder(command)
-            .directory(project.toFile())
-            .redirectErrorStream(true)
-            .redirectOutput(output.toFile())
-            .start()
-        val shutdown = Thread { stopReplayProcess(process) }
-        Runtime.getRuntime().addShutdownHook(shutdown)
-        val status = try {
-            process.waitFor()
-        } catch (interrupted: InterruptedException) {
-            stopReplayProcess(process)
-            Thread.currentThread().interrupt()
-            throw GradleException("Literal replay interrupted during ${stage.label}.", interrupted)
-        } finally {
-            runCatching { Runtime.getRuntime().removeShutdownHook(shutdown) }
+        val execution = runCatching {
+            val process = ProcessBuilder(command)
+                .directory(project.toFile())
+                .redirectErrorStream(true)
+                .redirectOutput(output.toFile())
+                .start()
+            val shutdown = Thread { stopReplayProcess(process) }
+            Runtime.getRuntime().addShutdownHook(shutdown)
+            try {
+                process.waitFor()
+            } catch (interrupted: InterruptedException) {
+                stopReplayProcess(process)
+                throw GradleException("Literal replay interrupted during ${stage.label}.", interrupted)
+            } finally {
+                runCatching { Runtime.getRuntime().removeShutdownHook(shutdown) }
+            }
         }
-
-        return ReplayRun(
-            stage, project, status, readReplayTests(xml),
-            if (Files.isRegularFile(metadata)) Files.readString(metadata) else "",
-            output,
-        )
-    }
-
-    private companion object {
-        val PRIVATE_ROOT_DIRS = setOf(".git", ".gradle", ".kotlin")
+        val status = execution.getOrDefault(-1)
+        testTasks.zip(captures).forEach { (taskPath, capture) ->
+            val observation = readReplayObservation(capture, reachSite, witnessFingerprint)
+            val tests = readReplayTests(capture.resolve("junit-xml"))
+            val metadata = capture.resolve("metadata.txt")
+            val taskExitCode = when {
+                observation.events.any { it.outcome == "FAILED" } ||
+                    tests.any { it.outcome == ReplayTestOutcome.FAILED } -> status.takeUnless { it == 0 } ?: 1
+                Files.exists(capture.resolve("task-completed")) -> 0
+                else -> status
+            }
+            observe(ReplayRun(stage, taskPath, project, taskExitCode, status, tests,
+                if (Files.isRegularFile(metadata)) Files.readString(metadata) else "", output, observation))
+        }
+        if (execution.exceptionOrNull()?.cause is InterruptedException) Thread.currentThread().interrupt()
+        execution.getOrThrow()
+        if (status < 0 || status >= 128) {
+            throw GradleException("Literal replay interrupted during ${stage.label} (wrapper exit $status).")
+        }
     }
 }
 
@@ -168,16 +226,26 @@ private fun stopReplayProcess(process: Process) {
     process.destroyForcibly()
 }
 
-private fun copyTree(source: Path, destination: Path, excludes: Set<Path> = emptySet()) {
+private fun copyTree(
+    source: Path,
+    destination: Path,
+    excludes: Set<Path> = emptySet(),
+    excludeBuildState: Boolean = false,
+) {
     Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
         override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-            if (dir in excludes) return FileVisitResult.SKIP_SUBTREE
+            if (dir in excludes || (excludeBuildState && dir != source &&
+                    dir.fileName.toString() in setOf(".git", ".gradle", ".kotlin"))) {
+                return FileVisitResult.SKIP_SUBTREE
+            }
             Files.createDirectories(destination.resolve(source.relativize(dir)))
             return FileVisitResult.CONTINUE
         }
 
         override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-            if (file in excludes) return FileVisitResult.CONTINUE
+            if (file in excludes || (excludeBuildState && file.fileName.toString() == ".git")) {
+                return FileVisitResult.CONTINUE
+            }
             if (!attrs.isRegularFile) {
                 throw GradleException("Literal replay cannot safely copy a symbolic link or special input: $file")
             }
@@ -218,7 +286,12 @@ private fun readReplayTests(directory: Path): List<ReplayTest> {
     }.newDocumentBuilder()
     return Files.list(directory).use { paths ->
         paths.filter { it.extension == "xml" }.sorted().toList().flatMap { file ->
-            val cases = parser.parse(file.toFile()).getElementsByTagName("testcase")
+            val cases = try {
+                parser.parse(file.toFile()).getElementsByTagName("testcase")
+            } catch (_: org.xml.sax.SAXException) {
+                // A killed Gradle worker can leave one unfinished report, alongside valid files.
+                return@flatMap emptyList()
+            }
             (0 until cases.length).map { index ->
                 val test = cases.item(index) as Element
                 val failure = (test.getElementsByTagName("failure").item(0)

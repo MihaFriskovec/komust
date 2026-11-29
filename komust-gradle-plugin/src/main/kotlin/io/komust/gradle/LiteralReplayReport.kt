@@ -1,0 +1,176 @@
+package io.komust.gradle
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+
+internal enum class ReplayStatus {
+    KILLED, SURVIVED, UNCOVERED, INVALID, UNSUPPORTED, INCONCLUSIVE, BASELINE_FAILED,
+}
+
+internal data class ReplayVerdict(
+    val status: ReplayStatus,
+    val reason: String,
+    val cutoff: String? = null,
+    val taskPath: String? = null,
+    val eventId: String? = null,
+)
+
+internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exception?): ReplayVerdict {
+    if (stopped is ReplayBaselineException) {
+        return ReplayVerdict(ReplayStatus.BASELINE_FAILED, stopped.message.orEmpty().substringBefore('\n'))
+    }
+
+    val original = runs.filter { it.stage == ReplayStage.ORIGINAL }
+    val literal = runs.filter { it.stage == ReplayStage.LITERAL }
+    val confirmation = runs.filter { it.stage == ReplayStage.CONFIRMATION }
+    val restored = runs.filter { it.stage == ReplayStage.RESTORED }
+    val diagnostic = literal.firstOrNull()?.log?.let(::compilerDiagnostic)
+    val cutoff = stopped?.message?.substringBefore('\n') ?: (literal + confirmation)
+        .firstOrNull { !it.observation.complete }
+        ?.let { "${it.stage.label} ${it.taskPath} did not produce a complete JUnit Platform trace" }
+
+    if (stopped == null && original.any { it.observation.events.isEmpty() && it.tests.isNotEmpty() }) {
+        return ReplayVerdict(ReplayStatus.UNSUPPORTED, "A declared task does not expose JUnit Platform leaf and container events.")
+    }
+    if (stopped == null && diagnostic != null && literal.none { it.observation.events.isNotEmpty() }) {
+        return ReplayVerdict(ReplayStatus.INVALID, "The Kotlin compiler rejected the literal edit at ${edit.path}: $diagnostic")
+    }
+
+    val confirmedFailures = confirmation.flatMap { it.triplets() }
+        .filter { it.second.outcome == "FAILED" }
+        .associate { (run, event) -> (run.taskPath to event.id) to event.detail }
+    val baselinePasses = original.flatMap { it.triplets() }
+        .filter { it.second.outcome == "PASSED" }
+        .map { (run, event) -> run.taskPath to event.id }.toSet()
+    val restoredPasses = restored.flatMap { it.triplets() }
+        .filter { it.second.outcome == "PASSED" }
+        .map { (run, event) -> run.taskPath to event.id }.toSet()
+    val killingEvent = literal.flatMap { it.triplets() }.firstOrNull { (run, event) ->
+        val key = run.taskPath to event.id
+        event.outcome == "FAILED" && event.detail.isNotBlank() && key in baselinePasses &&
+            (restored.isEmpty() || key in restoredPasses) && confirmedFailures[key] == event.detail
+    }
+    if (killingEvent != null) {
+        val (run, event) = killingEvent
+        return ReplayVerdict(ReplayStatus.KILLED, event.detail, cutoff, run.taskPath, event.id)
+    }
+
+    val healthyOriginal = original.isNotEmpty() && original.size == restored.size &&
+        original.all { it.observation.complete }
+    if (cutoff != null || !healthyOriginal || original.inventory() != restored.inventory()) {
+        return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "The original and restored opportunities could not be verified.", cutoff)
+    }
+    if (literal.any { it.observation.events.any { event -> event.outcome == "ABORTED" } }) {
+        return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "At least one eligible leaf or container aborted during the literal run.")
+    }
+    if (!literal.matches(original)) {
+        return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Literal outcomes or opportunities differed without a reproducible attributed failure.")
+    }
+    if (literal.all { it.observation.reach.visits == 0 }) {
+        return ReplayVerdict(ReplayStatus.UNCOVERED, "The qualified probe completed in every literal test JVM and observed zero visits.")
+    }
+    if (confirmation.matches(original) && literal.provesReach() && confirmation.provesReach()) {
+        return ReplayVerdict(ReplayStatus.SURVIVED, "The exact edit was reached in both complete, independent literal executions.")
+    }
+    return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Exact expression reach or independent literal confirmation is unavailable.")
+}
+
+private fun ReplayRun.triplets() = observation.events.filter(ReplayEvent::terminal).map { this to it }
+
+private fun List<ReplayRun>.inventory() = flatMap { it.triplets() }
+    .groupingBy { (run, event) -> listOf(run.taskPath, event.kind, event.id, event.outcome) }.eachCount()
+
+private fun List<ReplayRun>.matches(baseline: List<ReplayRun>): Boolean =
+    size == baseline.size && all { it.exitCode == 0 && it.observation.complete } && inventory() == baseline.inventory()
+
+private fun List<ReplayRun>.provesReach(): Boolean =
+    all { it.observation.reach.visits != null } && any { (it.observation.reach.visits ?: 0) > 0 }
+
+private fun compilerDiagnostic(log: Path): String? {
+    if (!Files.isRegularFile(log)) return null
+    return Files.lines(log).use { lines ->
+        lines.filter { it.startsWith("e: ") && it.contains(".kt:") }.findFirst().orElse(null)
+    }
+}
+
+internal fun writeReplayReport(
+    file: Path,
+    edit: ReplayEdit,
+    paths: List<String>,
+    inputs: ReplayInputs?,
+    runs: List<ReplayRun>,
+    verdict: ReplayVerdict,
+) {
+    val report = buildJsonObject {
+        put("schemaVersion", 1)
+        put("edit", buildJsonObject {
+            put("path", edit.path)
+            put("startOffset", edit.startOffset)
+            put("endOffset", edit.endOffset)
+            put("original", edit.original)
+            put("replacement", edit.replacement)
+        })
+        put("tasks", buildJsonArray { paths.forEach { add(it) } })
+        put("inputsSha256", inputs?.fingerprint)
+        put("wrapper", inputs?.wrapper)
+        put("verdict", buildJsonObject {
+            put("status", verdict.status.name)
+            put("reason", verdict.reason)
+            put("cutoff", verdict.cutoff)
+            put("taskPath", verdict.taskPath)
+            put("eventId", verdict.eventId)
+        })
+        put("runs", buildJsonArray {
+            runs.forEach { run -> add(buildJsonObject {
+                put("stage", run.stage.name)
+                put("taskPath", run.taskPath)
+                put("exitCode", run.exitCode)
+                put("wrapperExitCode", run.wrapperExitCode)
+                put("complete", run.observation.complete)
+                put("metadata", run.metadata)
+                put("events", buildJsonArray {
+                    run.observation.events.forEach { event -> add(buildJsonObject {
+                        put("worker", event.worker)
+                        put("kind", event.kind)
+                        put("id", event.id)
+                        put("displayName", event.displayName)
+                        put("outcome", event.outcome)
+                        put("failure", event.detail.takeIf { event.outcome == "FAILED" || event.outcome == "ABORTED" })
+                        put("detail", event.detail.ifBlank { null })
+                        put("artifact", event.artifact.ifBlank { null })
+                    }) }
+                })
+                put("reach", buildJsonObject {
+                    put("site", run.observation.reach.site)
+                    put("editSha256", run.observation.reach.editSha256)
+                    val count = run.observation.reach.visits
+                    if (count == null) put("visits", JsonNull) else put("visits", count)
+                    put("observations", buildJsonArray {
+                        run.observation.reach.observations.forEach { visit -> add(buildJsonObject {
+                            put("worker", visit.worker)
+                            put("eventId", visit.testId.ifBlank { null })
+                            put("artifact", visit.artifact)
+                            put("detail", visit.detail)
+                        }) }
+                    })
+                })
+            }) }
+        })
+    }
+    Files.createDirectories(file.parent)
+    val temporary = Files.createTempFile(file.parent, "replay-", ".tmp")
+    try {
+        Files.writeString(temporary, Json { prettyPrint = true }.encodeToString(report) + "\n")
+        Files.move(temporary, file, ATOMIC_MOVE, REPLACE_EXISTING)
+    } finally {
+        Files.deleteIfExists(temporary)
+    }
+}

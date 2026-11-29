@@ -3,23 +3,35 @@ package io.komust.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.options.Option
 import org.gradle.work.DisableCachingByDefault
 import java.nio.file.Files
+import java.io.File
 
 @DisableCachingByDefault(because = "A literal replay always runs fresh builds and tests")
 abstract class LiteralReplayTask : DefaultTask() {
     @get:Internal abstract val rootDirectory: DirectoryProperty
     @get:Internal abstract val buildOutput: DirectoryProperty
+    @get:Internal abstract val buildOutputs: ListProperty<String>
     @get:Internal abstract val standalone: Property<Boolean>
     @get:Internal abstract val offline: Property<Boolean>
-    @get:Internal abstract val testTask: Property<String>
 
-    @Option(option = "test-task", description = "The existing Gradle Test task to replay.")
-    fun selectTestTask(value: String) = testTask.set(value)
+    @get:Internal abstract val testTasks: ListProperty<String>
+
+    @Option(option = "test-task", description = "One existing Gradle Test task to replay.")
+    fun selectTestTask(value: String) = testTasks.set(listOf(value))
+
+    @Option(option = "test-tasks", description = "Ordered comma-separated paths of existing Gradle Test tasks.")
+    fun selectTestTasks(value: String) = testTasks.set(value.split(','))
+
+    @get:Internal abstract val reachSite: Property<String>
+
+    @Option(option = "reach-site", description = "Independently verified expression probe ID for the supplied edit.")
+    fun selectReachSite(value: String) = reachSite.set(value)
 
     @get:Internal abstract val source: Property<String>
     @Option(option = "source", description = "The Kotlin file path relative to the consumer root.")
@@ -44,57 +56,80 @@ abstract class LiteralReplayTask : DefaultTask() {
     @TaskAction
     fun runReplay() {
         if (!standalone.get()) {
-            throw GradleException("Literal replay currently requires a standalone, one-module Gradle build.")
+            throw GradleException("Literal replay currently requires a standalone Gradle build without included builds.")
         }
-        val root = rootDirectory.get().asFile.toPath().normalize()
-        val output = buildOutput.get().asFile.toPath().normalize()
+        val root = rootDirectory.get().asFile.canonicalFile.toPath()
+        val output = buildOutput.get().asFile.canonicalFile.toPath()
         if (output == root || !output.startsWith(root)) {
             throw GradleException("Literal replay requires the Gradle build directory inside the consumer project.")
         }
-        val testPath = ":" + required(testTask, "test-task").removePrefix(":")
-        if (!testPath.matches(Regex(":[A-Za-z0-9_][A-Za-z0-9_.-]*"))) {
-            throw GradleException("Literal replay requires an explicit Test task in the consumer root project.")
+        val paths = testTasks.get().map { ":" + it.trim().removePrefix(":") }
+        val pathPattern = Regex("(:[A-Za-z0-9_][A-Za-z0-9_.-]*)+")
+        if (paths.isEmpty() || paths.any { !it.matches(pathPattern) } || paths.size != paths.toSet().size) {
+            throw GradleException("Literal replay requires distinct existing Gradle Test paths via --test-task or --test-tasks.")
         }
-        val edit = ReplayEdit(
+        val edit = explicitEdit()
+        val scratch = Files.createTempDirectory("komust-literal-replay-")
+        val report = output.resolve("komust/replay.json")
+        val runs = mutableListOf<ReplayRun>()
+        var inputs: ReplayInputs? = null
+        var stopped: Exception? = null
+        try {
+            val pending = ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Replay has not completed its original stage.",
+                cutoff = "The original test tasks have not finished.")
+            writeReplayReport(report, edit, paths, inputs, runs, pending)
+            val runner = LiteralReplay(root, scratch, paths, offline.get(),
+                buildOutputs.get().map { File(it).canonicalFile.toPath() }.toSet() + setOf(output), reachSite.orNull)
+            runner.replay(edit, { replayInputs ->
+                inputs = replayInputs
+                val start = replayInputs.source.take(edit.startOffset)
+                val end = replayInputs.source.take(edit.endOffset)
+                logger.lifecycle("komust: literal replay ${paths.joinToString()} with fresh tasks, build-cache and verdict reuse off")
+                logger.lifecycle("komust: ${edit.path}:${location(start)}-${location(end)} [${edit.startOffset}, ${edit.endOffset})")
+                logger.lifecycle("komust: -${edit.original}\nkomust: +${edit.replacement}")
+                logger.lifecycle("komust: inputs SHA-256=${replayInputs.fingerprint}; wrapper=${replayInputs.wrapper}; offline=${offline.get()}")
+            }, { run ->
+                runs.add(run)
+                logger.lifecycle("komust: ${run.stage.label} ${run.taskPath} exit=${run.exitCode} tests=${run.tests.size}")
+                if (run.stage != ReplayStage.CONFIRMATION) logTests(run)
+                if (run.taskPath == paths.last()) {
+                    val unfinished = GradleException("Replay has not completed after ${run.stage.label}.")
+                    writeReplayReport(report, edit, paths, inputs, runs, replayVerdict(edit, runs, unfinished))
+                }
+            })
+        } catch (failure: Exception) {
+            stopped = failure
+            throw failure
+        } finally {
+            val interrupted = Thread.interrupted()
+            try {
+                val verdict = replayVerdict(edit, runs, stopped)
+                writeReplayReport(report, edit, paths, inputs, runs, verdict)
+                logger.lifecycle("komust: ${verdict.status}: ${verdict.reason}")
+                logger.lifecycle("komust: replay report → $report")
+            } finally {
+                if (!scratch.toFile().deleteRecursively()) {
+                    logger.warn("komust: could not remove isolated replay directory $scratch")
+                }
+                if (interrupted) Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    private fun explicitEdit(): ReplayEdit =
+        ReplayEdit(
             required(source, "source"),
             parseOffset(startOffset, "start-offset"),
             parseOffset(endOffset, "end-offset"),
             required(original, "original"),
             required(replacement, "replacement"),
         )
-        val scratch = Files.createTempDirectory("komust-literal-replay-")
-        try {
-            val runs = LiteralReplay(root, scratch, testPath, offline.get(), output).replay(edit, { inputs ->
-                val start = inputs.source.take(edit.startOffset)
-                val end = inputs.source.take(edit.endOffset)
-                logger.lifecycle("komust: literal replay $testPath with fresh tasks, build-cache and verdict reuse off")
-                logger.lifecycle("komust: ${edit.path}:${location(start)}-${location(end)} [${edit.startOffset}, ${edit.endOffset})")
-                logger.lifecycle("komust: -${edit.original}\nkomust: +${edit.replacement}")
-                logger.lifecycle("komust: inputs SHA-256=${inputs.fingerprint}; wrapper=${inputs.wrapper}; offline=${offline.get()}")
-            }, { run ->
-                logger.lifecycle("komust: ${run.stage.label} $testPath exit=${run.exitCode} tests=${run.tests.size}")
-                if (run.metadata.isNotBlank()) logger.lifecycle(run.metadata)
-                run.tests.forEach { test ->
-                    logger.lifecycle("komust: ${test.id} ${test.outcome}${test.failure?.let { " $it" }.orEmpty()}")
-                    if (test.output.isNotBlank()) logger.lifecycle(test.output)
-                }
-            })
 
-            val baseline = runs.first().tests.map { it.id to it.outcome }
-            if (runs.last().tests.map { it.id to it.outcome } != baseline) {
-                throw GradleException("Replay inconclusive: original and restored test inventories or outcomes differ.")
-            }
-            val literal = runs[1]
-            val opportunities = baseline.map { (id, outcome) -> id to (outcome != ReplayTestOutcome.SKIPPED) }
-            if (literal.tests.map { it.id to (it.outcome != ReplayTestOutcome.SKIPPED) } != opportunities ||
-                (literal.exitCode != 0 && literal.tests.none { it.outcome == ReplayTestOutcome.FAILED })
-            ) {
-                throw GradleException("Replay inconclusive: literal test execution did not reproduce the baseline inventory.\n${Files.readString(literal.log)}")
-            }
-        } finally {
-            if (!scratch.toFile().deleteRecursively()) {
-                logger.warn("komust: could not remove isolated replay directory $scratch")
-            }
+    private fun logTests(run: ReplayRun) {
+        if (run.metadata.isNotBlank()) logger.lifecycle(run.metadata)
+        run.tests.forEach { test ->
+            logger.lifecycle("komust: ${test.id} ${test.outcome}${test.failure?.let { " $it" }.orEmpty()}")
+            if (test.output.isNotBlank()) logger.lifecycle(test.output)
         }
     }
 
