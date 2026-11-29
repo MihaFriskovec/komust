@@ -144,6 +144,27 @@ def verify_controls(project):
     print("wrong witness, invalid edit and red baseline controls passed", flush=True)
 
 
+def verify_cutoff(project):
+    wrapper = project / "gradlew"
+    wrapper.rename(project / "gradlew.delegate")
+    wrapper.write_text("""#!/bin/sh
+for argument in "$@"; do
+    case "$argument" in
+        -Dkomust.replay.capture=*/literal) exit 130 ;;
+    esac
+done
+exec "$0.delegate" "$@"
+""")
+    wrapper.chmod(0o755)
+    code, report = replay(project, "direct")
+    assert code != 0 and report["verdict"]["status"] == "INCONCLUSIVE", report
+    assert "literal" in report["verdict"]["cutoff"] and "130" in report["verdict"]["cutoff"], report
+    baseline = [run for run in report["runs"] if run["stage"] == "ORIGINAL"]
+    assert len(baseline) == 2 and all(run["complete"] for run in baseline), report
+    assert not any(run["stage"] == "RESTORED" for run in report["runs"]), report
+    print("interrupted wrapper retained completed original suites and recorded the cutoff", flush=True)
+
+
 def main():
     result = gradle(ROOT, PUBLISH)
     print(result.stdout, flush=True)
@@ -157,6 +178,7 @@ def main():
             checks = [workers.submit(verify, prepare(root / site), [site]) for site in sites]
             if not selection:
                 checks.append(workers.submit(verify_controls, prepare(root / "controls")))
+                checks.append(workers.submit(verify_cutoff, prepare(root / "cutoff")))
             for check in checks:
                 check.result()
 
