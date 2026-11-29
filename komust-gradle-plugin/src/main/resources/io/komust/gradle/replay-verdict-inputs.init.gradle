@@ -1,6 +1,7 @@
 import groovy.json.JsonOutput
 import org.gradle.api.file.FileCollection
 import org.gradle.api.provider.Provider
+import org.gradle.jvm.toolchain.JavaLanguageVersion
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
 
@@ -21,29 +22,32 @@ def fileContent = { File file ->
 
 gradle.projectsEvaluated {
     def paths = System.getProperty('komust.replay.testTasks').split(',') as List
-    def capture = new File(System.getProperty('komust.replay.capture'))
+    def rawCapture = new File(System.getProperty('komust.replay.capture'))
+    def capture = rawCapture.canonicalFile
     def root = gradle.rootProject.projectDir.canonicalFile
     def shared = capture.parentFile
     def beforeTestOnly = Boolean.getBoolean('komust.replay.inputProbe')
     def normalize = { String value ->
-        value.replace(root.path, '<consumer>').replace(capture.path, '<capture>').replace(shared.path, '<replay>')
+        value.replace(root.path, '<consumer>').replace(rawCapture.path + '/project', '<consumer>')
+            .replace(capture.path, '<capture>').replace(rawCapture.path, '<capture>')
+            .replace(shared.path, '<replay>').replace(rawCapture.parent, '<replay>')
     }
     def files = [:]
     def fileKey = { File file ->
         def canonical = file.canonicalFile
         def key = normalize(canonical.path)
         if (!files.containsKey(canonical)) {
-            if (file.absoluteFile.toPath().normalize() != canonical.toPath()) {
+            if (Files.isSymbolicLink(file.toPath())) {
                 throw new IllegalArgumentException("Unresolved file input")
             }
             files[canonical] = [
                 key,
-                !file.exists() ? 'missing' : file.isFile() ? fileContent(file) : Files.walk(file.toPath()).withCloseable { tree ->
+                !canonical.exists() ? 'missing' : canonical.isFile() ? fileContent(canonical) : Files.walk(canonical.toPath()).withCloseable { tree ->
                     tree.sorted().map { path ->
                         if (Files.isSymbolicLink(path)) throw new IllegalArgumentException("Symbolic link in declared file input")
-                        if (Files.isDirectory(path)) return [file.toPath().relativize(path).toString(), 'directory']
+                        if (Files.isDirectory(path)) return [canonical.toPath().relativize(path).toString(), 'directory']
                         if (!Files.isRegularFile(path)) throw new IllegalArgumentException("Special file in declared input")
-                        [file.toPath().relativize(path).toString(), fileContent(path.toFile())]
+                        [canonical.toPath().relativize(path).toString(), fileContent(path.toFile())]
                     }.toList().with { sha(JsonOutput.toJson(it).getBytes('UTF-8')) }
                 }
             ]
@@ -62,9 +66,16 @@ gradle.projectsEvaluated {
             [(normalize(key.toString())): inputValue(item)]
         }.sort()
         if (value instanceof Iterable || value.class.array) return value.collect(inputValue)
+        if (value instanceof JavaLanguageVersion) return value.asInt()
+        // Gradle exposes nested Test beans as implementation markers alongside their flattened inputs.
+        // Only built-in implementations are covered by the hashed Gradle distribution.
+        if (value.class.name == 'org.gradle.internal.snapshot.impl.ImplementationValue' &&
+            value.implementationClassIdentifier.startsWith('org.gradle.')) return value.implementationClassIdentifier
         throw new IllegalArgumentException("Unresolved property input of type " + value.class.name)
     }
     def inputsFor = { Test test ->
+        files.clear()
+        if (gradle.gradleHomeDir == null) throw new IllegalArgumentException("Unresolved Gradle installation")
         def jdk = test.javaLauncher.get().metadata.installationPath.asFile.canonicalFile
         def daemonJdk = new File(System.getProperty('java.home')).canonicalFile
         def options = test.options
@@ -97,11 +108,11 @@ gradle.projectsEvaluated {
                 test.workingDir.path, test.maxParallelForks, test.forkEvery, test.failFast, test.ignoreFailures,
                 test.scanForTestClasses, test.enableAssertions,
             ]),
-            fileKey(new File(jdk, 'release')), fileKey(new File(jdk, 'bin/java')), fileKey(new File(jdk, 'lib/modules')),
-            fileKey(new File(daemonJdk, 'release')), fileKey(new File(daemonJdk, 'bin/java')),
-            fileKey(new File(daemonJdk, 'lib/modules')),
+            [jdk, daemonJdk].collect { installation ->
+                ['release', 'bin', 'lib', 'conf'].collect { fileKey(new File(installation, it)) }
+            },
             gradle.gradleVersion,
-            gradle.gradleHomeDir == null ? null : fileKey(new File(gradle.gradleHomeDir, 'lib')),
+            ['lib', 'bin', 'init.d'].collect { fileKey(new File(gradle.gradleHomeDir, it)) },
             [new File(gradle.gradleUserHomeDir, 'gradle.properties'), new File(gradle.gradleUserHomeDir, 'init.gradle'),
              new File(gradle.gradleUserHomeDir, 'init.gradle.kts'), new File(gradle.gradleUserHomeDir, 'init.d')].collect(fileKey),
             gradle.taskGraph.allTasks.collect { [it.path, it.class.name, it.enabled] },
