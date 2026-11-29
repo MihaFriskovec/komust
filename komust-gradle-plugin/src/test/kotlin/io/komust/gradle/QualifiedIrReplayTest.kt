@@ -1,6 +1,7 @@
 package io.komust.gradle
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -31,16 +32,16 @@ class QualifiedIrReplayTest {
             val start = source.indexOf(original)
             require(start >= 0) { "$key no longer has an exact source edit" }
             val edit = ReplayEdit(path, start, start + original.length, original, replacement, module = ":")
-            FrozenEdit(key, source, edit, field("tier") != "benchmark")
+            FrozenEdit(key, source, edit, data["operator"]?.jsonPrimitive?.contentOrNull)
         }
         assertEquals(17, edits.size)
-        assertEquals(8, edits.count { it.catalog })
+        assertEquals(8, edits.mapNotNull { it.operator }.toSet().size)
         val byDefault = edits.filter { qualifiedIrRoute(it.edit, it.source, "2.4.0", false).binding != null }
         val withOptIn = edits.filter { qualifiedIrRoute(it.edit, it.source, "2.4.0", true).binding != null }
         assertEquals(setOf("logic", "delegate", "sequence"), byDefault.map { it.key }.toSet())
         assertEquals(setOf("logic", "delegate", "sequence", "fallback"), withOptIn.map { it.key }.toSet())
-        assertEquals(1, byDefault.count { it.catalog })
-        assertEquals(2, withOptIn.count { it.catalog })
+        assertEquals(1, byDefault.mapNotNull { it.operator }.toSet().size)
+        assertEquals(2, withOptIn.mapNotNull { it.operator }.toSet().size)
         assertTrue(edits.all { qualifiedIrRoute(it.edit, it.source, "2.5.0", true).binding == null })
     }
 
@@ -59,5 +60,5 @@ class QualifiedIrReplayTest {
         }
     }
 
-    private data class FrozenEdit(val key: String, val source: String, val edit: ReplayEdit, val catalog: Boolean)
+    private data class FrozenEdit(val key: String, val source: String, val edit: ReplayEdit, val operator: String?)
 }

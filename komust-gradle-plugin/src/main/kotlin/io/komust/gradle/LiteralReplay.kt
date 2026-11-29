@@ -204,13 +204,13 @@ internal class LiteralReplay(
             return project
         }
 
-        if (verdictInputs != null && cache?.mayReuse(editKey, snapshotKey) == true) {
+        if (verdictInputs != null && cache.mayReuse(editKey, snapshotKey) == true) {
             val verified = runCatching {
                 for (stage in listOf(ReplayStage.ORIGINAL, ReplayStage.LITERAL)) {
                     val project = prepareStage(stage)
                     runTests(stage, project.parent, project, initScript, rebuildScript, listener, editKey, null, verdictInputs, true, emptyList()) {}
                 }
-                cache?.lookup(editKey, verdictInputProof(snapshotKey))
+                cache.lookup(editKey, verdictInputProof(snapshotKey))
             }
             if (verified.exceptionOrNull()?.cause is InterruptedException || Thread.currentThread().isInterrupted) {
                 verified.getOrThrow()
