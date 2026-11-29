@@ -1,5 +1,7 @@
 package io.komust.gradle
 
+import io.komust.scope.ScopeResolutionException
+import io.komust.scope.ScopeResolver
 import org.gradle.api.Project
 import org.gradle.api.attributes.Category
 import org.gradle.api.attributes.Usage
@@ -148,9 +150,11 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 "$pluginGroup:komust-compiler-plugin:$komustVersion",
             )
             wireMutationCompilation(target)
+            wireAuthoredDiscovery(target)
             target.tasks.register("mutationReplay", LiteralReplayTask::class.java) { task ->
                 task.group = GROUP
-                task.description = "Replays one explicit Kotlin source edit with the consumer's Gradle Test task."
+                task.description = "Replays one authored Kotlin source edit with the consumer's Gradle Test task."
+                task.authoredCatalog.set(target.layout.buildDirectory.file("komust/authored-edits-main.json"))
                 task.rootDirectory.set(target.rootProject.layout.projectDirectory)
                 task.buildOutput.set(target.rootProject.layout.buildDirectory)
                 task.standalone.set(target.provider {
@@ -209,6 +213,58 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         }
     }
 
+    private fun wireAuthoredDiscovery(project: Project) {
+        val kotlin = project.extensions.getByType(KotlinJvmProjectExtension::class.java)
+        val main = kotlin.target.compilations.getByName(SourceSet.MAIN_SOURCE_SET_NAME)
+        val discovery = kotlin.target.compilations.create(DISCOVERY_COMPILATION_NAME)
+        val catalog = project.layout.buildDirectory.file("komust/authored-edits-main.json")
+        val discoveryScope = project.tasks.register("komustResolveDiscoveryScope", KomustResolveScopeTask::class.java)
+        val discover = project.tasks.register("mutationDiscover", MutationDiscoverTask::class.java) { task ->
+            task.group = GROUP
+            task.description = "Discovers authored Kotlin edits in the requested Mutation Scope."
+            task.catalog.set(catalog)
+            task.dependsOn(discovery.compileTaskProvider)
+            task.sources.from(main.defaultSourceSet.kotlin)
+        }
+        discoveryScope.configure { scope ->
+            scope.projectDirectory.set(project.rootProject.layout.projectDirectory)
+            scope.baseRef.set(extension.baseRef)
+            scope.scopeJson.set(project.layout.buildDirectory.file("komust/discovery-scope.json"))
+            scope.scopeMode.set(project.layout.buildDirectory.file("komust/discovery-scope.mode"))
+            scope.allScope.set(discover.flatMap { it.allScope })
+            scope.since.set(discover.flatMap { it.since })
+            scope.files.set(discover.flatMap { it.files })
+            scope.scopeDocument.set(discover.flatMap { it.scopeDocument })
+            scope.outputs.upToDateWhen { false }
+        }
+        discovery.compileTaskProvider.configure { compile ->
+            (compile as KotlinCompile).apply {
+                source(main.defaultSourceSet.kotlin)
+                source(main.compileTaskProvider.map { (it as KotlinCompile).javaSources })
+                libraries.from(main.compileDependencyFiles)
+                destinationDirectory.set(project.layout.buildDirectory.dir("komust/discovery-classes"))
+                dependsOn(discoveryScope)
+                inputs.file(discoveryScope.flatMap { it.scopeJson })
+                inputs.file(discoveryScope.flatMap { it.scopeMode })
+                outputs.file(catalog)
+                // Discovery needs the full set even if Kotlin could selectively
+                // recompile changed sources and leave other classes untouched.
+                incremental = false
+
+                val mainOptions = main.compileTaskProvider.map { (it as KotlinCompile).compilerOptions }
+                compilerOptions.apply {
+                    apiVersion.set(mainOptions.flatMap { it.apiVersion })
+                    languageVersion.set(mainOptions.flatMap { it.languageVersion })
+                    jvmTarget.set(mainOptions.flatMap { it.jvmTarget })
+                    jvmDefault.set(mainOptions.flatMap { it.jvmDefault })
+                    optIn.set(mainOptions.flatMap { it.optIn })
+                    freeCompilerArgs.set(mainOptions.flatMap { it.freeCompilerArgs })
+                    progressiveMode.set(mainOptions.flatMap { it.progressiveMode })
+                }
+            }
+        }
+    }
+
     // --- KotlinCompilerPluginSupportPlugin -------------------------------
 
     override fun getCompilerPluginId(): String = COMPILER_PLUGIN_ID
@@ -217,18 +273,34 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         SubpluginArtifact(pluginGroup, "komust-compiler-plugin", pluginVersion)
 
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
-        kotlinCompilation.name == MUTATION_COMPILATION_NAME
+        kotlinCompilation.name in setOf(MUTATION_COMPILATION_NAME, DISCOVERY_COMPILATION_NAME)
 
     override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.project
-        val manifest = project.layout.buildDirectory.file("komust/mutants-main.json").get().asFile
-        val scopeJson = project.layout.buildDirectory.file("komust/scope.json").get().asFile
-        val scopeMode = project.layout.buildDirectory.file("komust/scope.mode").get().asFile
+        val discovery = kotlinCompilation.name == DISCOVERY_COMPILATION_NAME
+        val scopeBase = if (discovery) "discovery-scope" else "scope"
+        val scopeJson = project.layout.buildDirectory.file("komust/$scopeBase.json")
+        val scopeMode = project.layout.buildDirectory.file("komust/$scopeBase.mode")
 
         return project.provider {
             buildList {
-                add(SubpluginOption("manifest", manifest.absolutePath))
-                add(SubpluginOption("projectDir", project.projectDir.absolutePath))
+                if (discovery) {
+                    val root = project.rootDir.toPath()
+                    val repository = try {
+                        ScopeResolver().repositoryRoot(root)
+                    } catch (_: ScopeResolutionException) {
+                        root // --all also works outside a Git checkout.
+                    }
+                    val catalog = project.layout.buildDirectory.file("komust/authored-edits-main.json").get().asFile
+                    add(SubpluginOption("authoredCatalog", catalog.absolutePath))
+                    add(SubpluginOption("authoredModule", project.path))
+                    add(SubpluginOption("authoredSourceSet", SourceSet.MAIN_SOURCE_SET_NAME))
+                    add(SubpluginOption("projectDir", repository.toString()))
+                } else {
+                    val manifest = project.layout.buildDirectory.file("komust/mutants-main.json").get().asFile
+                    add(SubpluginOption("manifest", manifest.absolutePath))
+                    add(SubpluginOption("projectDir", project.projectDir.absolutePath))
+                }
 
                 extension.operators.disabled.get().takeIf { it.isNotEmpty() }
                     ?.let { add(SubpluginOption("disabledOperators", it.joinToString(","))) }
@@ -240,9 +312,10 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
 
                 // scope.mode == "all" (the `--all` run) ⇒ omit the option so the
                 // compiler weaves the whole module (MutationScopeFilter.unfiltered).
-                val mode = scopeMode.takeIf { it.isFile }?.readText()?.trim()
-                if (mode != "all" && scopeJson.isFile) {
-                    add(SubpluginOption("scope", scopeJson.absolutePath))
+                val mode = scopeMode.get().asFile.takeIf { it.isFile }?.readText()?.trim()
+                val json = scopeJson.get().asFile
+                if (mode != "all" && json.isFile) {
+                    add(SubpluginOption("scope", json.absolutePath))
                 }
             }
         }
@@ -254,5 +327,6 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
 
         /** The one dedicated mutation compilation — distinct from `main`, so `compileKotlin` stays mutant-free. */
         const val MUTATION_COMPILATION_NAME: String = "komust"
+        const val DISCOVERY_COMPILATION_NAME: String = "komustDiscovery"
     }
 }

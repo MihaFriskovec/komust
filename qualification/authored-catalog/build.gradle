@@ -1,0 +1,70 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '2.4.0'
+    id 'io.komust' version '0.1.0-SNAPSHOT'
+}
+
+komust.operators.experimental.set(providers.gradleProperty('qualificationExperimental').isPresent())
+
+kotlin { jvmToolchain(21) }
+
+dependencies {
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2'
+    testImplementation platform('org.junit:junit-bom:6.1.3')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+def matrix = layout.projectDirectory.file('frozen.json')
+def generated = layout.buildDirectory.dir('generated/witnesses')
+def generateWitnesses = tasks.register('generateWitnesses') {
+    inputs.file(matrix)
+    outputs.dir(generated)
+    doLast {
+        def directory = generated.get().asFile
+        directory.mkdirs()
+        def records = new JsonSlurper().parse(matrix.asFile).findAll { it.exercise }
+        def strings = { values ->
+            values.collect { JsonOutput.toJson(it) }.join(', ')
+        }
+        def cases = records.collect { item ->
+            """
+            @Test fun ${item.key}() {
+                val v = ${item.exercise}
+                println("OBS ${item.key} " + v)
+                val expected = if (System.getProperty("qualification.literal") == "${item.key}") {
+                    listOf(${strings(item.literal)})
+                } else {
+                    listOf(${strings(item.original)})
+                }
+                assertEquals(expected, v)
+            }
+            @Test fun ${item.key}Weak() {
+                val v = ${item.exercise}
+                assertTrue(${item.weak})
+            }
+            """
+        }.join('\n')
+        new File(directory, 'FrozenWitnessTest.kt').text = """
+            package bench
+
+            import support.*
+            import kotlinx.coroutines.*
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertTrue
+
+            class FrozenWitnessTest {
+                $cases
+            }
+        """.stripIndent()
+    }
+}
+kotlin.sourceSets.test.kotlin.srcDir(generateWitnesses)
+tasks.named('test', Test) {
+    useJUnitPlatform()
+    testLogging.showStandardStreams = true
+    systemProperty 'qualification.literal', providers.gradleProperty('qualificationLiteral').getOrElse('')
+}

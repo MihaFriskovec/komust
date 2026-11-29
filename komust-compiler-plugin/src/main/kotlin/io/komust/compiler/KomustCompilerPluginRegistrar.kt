@@ -3,6 +3,7 @@ package io.komust.compiler
 import io.komust.compiler.ir.KotlinIrCompat
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import java.nio.file.Path
 
 /**
  * K2 entry point for `komust-compiler-plugin`.
@@ -29,6 +30,27 @@ public class KomustCompilerPluginRegistrar : CompilerPluginRegistrar() {
 
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
         val diagnostics = KotlinIrCompat.pluginDiagnostics(configuration)
+        val scopeFilter = MutationScopeFilter.from(
+            configuration.get(KomustCommandLineProcessor.KEY_SCOPE_PATH),
+            diagnostics,
+        )
+        val authoredCatalog = configuration.get(KomustCommandLineProcessor.KEY_AUTHORED_CATALOG)
+        if (authoredCatalog != null) {
+            KotlinIrCompat.registerIrExtension(
+                this,
+                AuthoredDiscovery(
+                    Path.of(authoredCatalog),
+                    Path.of(configuration.get(KomustCommandLineProcessor.KEY_PROJECT_DIR) ?: "."),
+                    configuration.get(KomustCommandLineProcessor.KEY_AUTHORED_MODULE) ?: ":",
+                    configuration.get(KomustCommandLineProcessor.KEY_AUTHORED_SOURCE_SET) ?: "main",
+                    scopeFilter,
+                    configuration.get(KomustCommandLineProcessor.KEY_ENABLED_OPERATORS).orEmpty(),
+                    configuration.get(KomustCommandLineProcessor.KEY_DISABLED_OPERATORS).orEmpty(),
+                    configuration.get(KomustCommandLineProcessor.KEY_EXPERIMENTAL_TIER) ?: false,
+                ),
+            )
+            return
+        }
         val config = OperatorConfig.resolve(
             disabledSlugs = configuration.get(KomustCommandLineProcessor.KEY_DISABLED_OPERATORS).orEmpty(),
             enabledSlugs = configuration.get(KomustCommandLineProcessor.KEY_ENABLED_OPERATORS).orEmpty(),
@@ -36,10 +58,6 @@ public class KomustCompilerPluginRegistrar : CompilerPluginRegistrar() {
             onUnknownSlug = { slug ->
                 diagnostics.warn("komust: unknown operator slug '$slug' in the enabled/disabled-operators option — ignoring.")
             },
-        )
-        val scopeFilter = MutationScopeFilter.from(
-            configuration.get(KomustCommandLineProcessor.KEY_SCOPE_PATH),
-            diagnostics,
         )
         KotlinIrCompat.registerIrExtension(
             this,

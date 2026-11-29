@@ -78,6 +78,9 @@ public class KomustCommandLineProcessor : CommandLineProcessor {
             required = false,
             allowMultipleOccurrences = false,
         ),
+        CliOption("authoredCatalog", "<path>", "Discover authored edits and write their catalog", required = false),
+        CliOption("authoredModule", "<path>", "Gradle project path of the authored source", required = false),
+        CliOption("authoredSourceSet", "<name>", "Gradle source set of the authored source", required = false),
     )
 
     override fun processOption(option: AbstractCliOption, value: String, configuration: CompilerConfiguration) {
@@ -94,6 +97,9 @@ public class KomustCommandLineProcessor : CommandLineProcessor {
                 configuration.put(KEY_MANIFEST_PATH, value)
             OPTION_PROJECT_DIR ->
                 configuration.put(KEY_PROJECT_DIR, value)
+            "authoredCatalog" -> configuration.put(KEY_AUTHORED_CATALOG, value)
+            "authoredModule" -> configuration.put(KEY_AUTHORED_MODULE, value)
+            "authoredSourceSet" -> configuration.put(KEY_AUTHORED_SOURCE_SET, value)
             else -> Unit
         }
     }
@@ -113,6 +119,10 @@ public class KomustCommandLineProcessor : CommandLineProcessor {
         internal const val OPTION_SCOPE: String = "scope"
         internal const val OPTION_MANIFEST: String = "manifest"
         internal const val OPTION_PROJECT_DIR: String = "projectDir"
+
+        internal val KEY_AUTHORED_CATALOG = CompilerConfigurationKey.create<String>("komust authored edit catalog")
+        internal val KEY_AUTHORED_MODULE = CompilerConfigurationKey.create<String>("komust authored edit module")
+        internal val KEY_AUTHORED_SOURCE_SET = CompilerConfigurationKey.create<String>("komust authored edit source set")
 
         internal val KEY_DISABLED_OPERATORS: CompilerConfigurationKey<List<String>> =
             CompilerConfigurationKey.create("komust disabled operator slugs")

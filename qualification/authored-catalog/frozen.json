@@ -1,0 +1,412 @@
+[
+  {
+    "key": "arithmetic",
+    "family": 1,
+    "before": "left() * right()",
+    "after": "left() / right()",
+    "exercise": "listOf(2,0).map { d -> obs { product({mark(\"L\",7)}, {mark(\"R\",d)}) } }",
+    "original": [
+      "14@L,R",
+      "0@L,R"
+    ],
+    "literal": [
+      "3@L,R",
+      "!ArithmeticException@L,R"
+    ],
+    "weak": "v[0].substringBefore(\"@\").toInt() > 0",
+    "token": "ARITH_TIMES_TO_DIV",
+    "line": 4,
+    "column": 50,
+    "path": "src/main/kotlin/bench/arithmetic.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "default",
+    "operator": "arithmetic"
+  },
+  {
+    "key": "ranges",
+    "family": 2,
+    "before": "1..limit",
+    "after": "1..<limit",
+    "exercise": "listOf(3 to 3, 1 to 0, 2 to 3).map { (d,l) -> obs { inside(d,l) } }",
+    "original": [
+      "true@",
+      "false@",
+      "true@"
+    ],
+    "literal": [
+      "false@",
+      "false@",
+      "true@"
+    ],
+    "weak": "v[1] == \"false@\"",
+    "token": null,
+    "line": 4,
+    "column": 43,
+    "path": "src/main/kotlin/bench/ranges.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "default",
+    "operator": "range-endpoint"
+  },
+  {
+    "key": "logic",
+    "family": 3,
+    "before": "allowed() && record()",
+    "after": "allowed() || record()",
+    "exercise": "listOf(false to false, false to true, true to false, true to true).map { (a,b) -> obs { decide({mark(\"L\",a)}, {mark(\"R\",b)}) } }",
+    "original": [
+      "false@L",
+      "false@L",
+      "false@L,R",
+      "true@L,R"
+    ],
+    "literal": [
+      "false@L,R",
+      "true@L,R",
+      "true@L",
+      "true@L"
+    ],
+    "weak": "v[0].startsWith(\"false@\")",
+    "token": "AND_TO_OR",
+    "line": 4,
+    "column": 61,
+    "path": "src/main/kotlin/bench/logic.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "default",
+    "operator": "boolean-logic"
+  },
+  {
+    "key": "fallback",
+    "family": 4,
+    "before": "readId() ?: defaultId()",
+    "after": "defaultId()",
+    "exercise": "listOf(\"saved\",null).map { s -> obs { lookup({mark(\"read\",s)}, {mark(\"fallback\",\"backup\")}) } }",
+    "original": [
+      "saved@read",
+      "backup@read,fallback"
+    ],
+    "literal": [
+      "backup@fallback",
+      "backup@fallback"
+    ],
+    "weak": "v[1].startsWith(\"backup@\")",
+    "token": "ELVIS_TO_DEFAULT",
+    "line": 4,
+    "column": 62,
+    "path": "src/main/kotlin/bench/fallback.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "experimental",
+    "operator": "elvis-default"
+  },
+  {
+    "key": "cast",
+    "family": 5,
+    "before": "as? String",
+    "after": "as String",
+    "exercise": "listOf(42,\"ok\",null).map { x -> obs { cast(x) } }",
+    "original": [
+      "null@",
+      "ok@",
+      "null@"
+    ],
+    "literal": [
+      "!ClassCastException@",
+      "ok@",
+      "!NullPointerException@"
+    ],
+    "weak": "v[1] == \"ok@\"",
+    "token": null,
+    "line": 4,
+    "column": 40,
+    "path": "src/main/kotlin/bench/cast.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "default",
+    "operator": "safe-cast"
+  },
+  {
+    "key": "exhaustive",
+    "family": 6,
+    "before": "Pending -> Action.RETRY",
+    "after": "Pending -> Action.STOP",
+    "exercise": "listOf(Pending,Done,Failed).map { s -> obs { action(s) } }",
+    "original": [
+      "RETRY@",
+      "KEEP@",
+      "STOP@"
+    ],
+    "literal": [
+      "STOP@",
+      "KEEP@",
+      "STOP@"
+    ],
+    "weak": "v[1] == \"KEEP@\"",
+    "token": null,
+    "line": 5,
+    "column": 5,
+    "path": "src/main/kotlin/bench/exhaustive.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "default",
+    "operator": "exhaustive-branch"
+  },
+  {
+    "key": "defaultArg",
+    "family": 7,
+    "before": "retry(attempts = 1)",
+    "after": "retry()",
+    "exercise": "listOf(obs { Retry(this).defaultArg() })",
+    "original": [
+      "1@retry(Int):1,failed"
+    ],
+    "literal": [
+      "3@retry(Int):3,failed,failed,failed"
+    ],
+    "weak": "v.single().substringBefore(\"@\").toInt() > 0",
+    "token": null,
+    "line": 4,
+    "column": 26,
+    "path": "src/main/kotlin/bench/defaultArg.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "default",
+    "operator": "argument-omission",
+    "attemptCounts": {
+      "original": 1,
+      "literal": 3
+    }
+  },
+  {
+    "key": "overloadArg",
+    "family": 7,
+    "before": "retry(attempts = 1)",
+    "after": "retry()",
+    "exercise": "listOf(obs { Overloaded(this).overloadArg() })",
+    "original": [
+      "1@retry(Int):1,failed"
+    ],
+    "literal": [
+      "99@retry()"
+    ],
+    "weak": "v.single().substringBefore(\"@\").toInt() > 0",
+    "token": null,
+    "line": 4,
+    "column": 32,
+    "path": "src/main/kotlin/bench/overloadArg.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "default",
+    "operator": "argument-omission",
+    "attemptCounts": {
+      "original": 1,
+      "literal": 0
+    }
+  },
+  {
+    "key": "copyUpdate",
+    "family": 8,
+    "before": "order.copy(paid = true)",
+    "after": "order.copy()",
+    "exercise": "listOf(false,true).map { p -> obs { val o=update(Order(p,\"X\")); \"${o.paid}/${o.code}\" } }",
+    "original": [
+      "true/X@",
+      "true/X@"
+    ],
+    "literal": [
+      "false/X@",
+      "true/X@"
+    ],
+    "weak": "v[1] == \"true/X@\"",
+    "token": null,
+    "line": 4,
+    "column": 35,
+    "path": "src/main/kotlin/bench/copyUpdate.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "default",
+    "operator": "copy-argument-omission"
+  },
+  {
+    "key": "identity",
+    "family": 9,
+    "before": "a == b",
+    "after": "a === b",
+    "exercise": "listOf(0,1,2).map { i -> obs { val a=Box(4); equal(a, when(i){0->a;1->Box(4);else->Box(5)}) } }",
+    "original": [
+      "true@",
+      "true@",
+      "false@"
+    ],
+    "literal": [
+      "true@",
+      "false@",
+      "false@"
+    ],
+    "weak": "v[0] == \"true@\"",
+    "token": null,
+    "line": 4,
+    "column": 28,
+    "path": "src/main/kotlin/bench/identity.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "benchmark"
+  },
+  {
+    "key": "overloadedOp",
+    "family": 10,
+    "before": "cost + fee",
+    "after": "cost - fee",
+    "exercise": "listOf(2,0).map { v -> obs { combine(Cost(7,this), Cost(v,this)) } }",
+    "original": [
+      "9@plus(7,2)",
+      "7@plus(7,0)"
+    ],
+    "literal": [
+      "5@minus(7,2)",
+      "7@minus(7,0)"
+    ],
+    "weak": "v[1].startsWith(\"7@\")",
+    "token": null,
+    "line": 4,
+    "column": 43,
+    "path": "src/main/kotlin/bench/overloadedOp.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "benchmark"
+  },
+  {
+    "key": "jump",
+    "family": 11,
+    "before": "break@outer",
+    "after": "break",
+    "exercise": "listOf(2,1).map { n -> obs { traverse(this,n); \"done\" } }",
+    "original": [
+      "done@1.1,1.2",
+      "done@1.1,1.2"
+    ],
+    "literal": [
+      "done@1.1,1.2,2.1,2.2",
+      "done@1.1,1.2"
+    ],
+    "weak": "v[1] == \"done@1.1,1.2\"",
+    "token": null,
+    "line": 8,
+    "column": 25,
+    "path": "src/main/kotlin/bench/jump.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "benchmark"
+  },
+  {
+    "key": "delegate",
+    "family": 13,
+    "before": "?: 1",
+    "after": "?: 0",
+    "exercise": "listOf(emptyMap<String,Int>(), mapOf(\"level\" to 8)).map { m -> obs { Meter(m).level } }",
+    "original": [
+      "1@",
+      "8@"
+    ],
+    "literal": [
+      "0@",
+      "8@"
+    ],
+    "weak": "v[1] == \"8@\"",
+    "token": "CONST_MINUS_1",
+    "line": 6,
+    "column": 85,
+    "path": "src/main/kotlin/bench/delegate.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "benchmark"
+  },
+  {
+    "key": "sequence",
+    "family": 14,
+    "before": "take(2)",
+    "after": "take(1)",
+    "exercise": "listOf(true,false).map { consume -> obs { val s=head(sequenceOf(1,2,3).map { mark(\"map$it\",it) }); if(consume) s.toList().joinToString(\"/\") else \"idle\" } }",
+    "original": [
+      "1/2@map1,map2",
+      "idle@"
+    ],
+    "literal": [
+      "1@map1",
+      "idle@"
+    ],
+    "weak": "v[1] == \"idle@\"",
+    "token": "CONST_MINUS_1",
+    "line": 4,
+    "column": 32,
+    "path": "src/main/kotlin/bench/sequence.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "benchmark"
+  },
+  {
+    "key": "cancel",
+    "family": 15,
+    "before": "currentCoroutineContext().ensureActive()",
+    "after": "",
+    "exercise": "listOf(false,true).map { cancelIt -> obs { val events=this; runBlocking { val child=launch { yield(); var i=0\n        try { work({ i++; if(cancelIt && i==2) { events.mark(\"cancel\",Unit); cancel(CancellationException(\"planned\")) } }, {events.mark(\"write\",Unit)}) }\n        catch(e:CancellationException) { events.mark(\"caught\",Unit); throw e }\n    }; child.join(); if(child.isCancelled) \"cancelled\" else \"completed\" } } }",
+    "original": [
+      "completed@write,write",
+      "cancelled@write,cancel,caught"
+    ],
+    "literal": [
+      "completed@write,write",
+      "cancelled@write,cancel,write"
+    ],
+    "weak": "v[0] == \"completed@write,write\"",
+    "token": "VOID_CALL_REMOVE",
+    "line": 8,
+    "column": 9,
+    "path": "src/main/kotlin/bench/cancel.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "benchmark"
+  },
+  {
+    "key": "interop",
+    "family": 16,
+    "before": "javaValue()?.length ?: -1",
+    "after": "javaValue()!!.length",
+    "exercise": "listOf(null,\"abc\").map { s -> val p=PlatformValue(s); obs { try { p.size() } finally { mark(\"calls=${p.calls}\",Unit) } } }",
+    "original": [
+      "-1@calls=1",
+      "3@calls=1"
+    ],
+    "literal": [
+      "!NullPointerException@calls=1",
+      "3@calls=1"
+    ],
+    "weak": "v[1] == \"3@calls=1\"",
+    "token": null,
+    "line": 4,
+    "column": 33,
+    "path": "src/main/kotlin/bench/interop.kt",
+    "module": ":",
+    "sourceSet": "main",
+    "tier": "benchmark"
+  },
+  {
+    "key": "inline",
+    "family": 12,
+    "before": "n >= min",
+    "after": "n > min",
+    "original": [
+      "true,true"
+    ],
+    "literal": [
+      "false,false"
+    ],
+    "path": "inline/lib/src/main/kotlin/decl/Boundary.kt",
+    "line": 3,
+    "module": ":lib",
+    "sourceSet": "main",
+    "tier": "benchmark"
+  }
+]
