@@ -142,7 +142,10 @@ internal fun verifyIrReplay(
             actual.map(::signature) != expected.map(::signature)) {
             return ReplayRoute(null, "Four-program comparison differed or was incomplete for ${ir.label}.")
         }
-        val id = verifiedIrCalls(scratch.resolve(ir.label), actual.size, binding.binaryClass, ir.activeIr)
+        val provenUnreached = expected.all { it.observation.reach.visits == 0 } &&
+            actual.all { it.observation.reach.visits == 0 }
+        val id = verifiedIrCalls(scratch.resolve(ir.label), actual, binding.binaryClass, ir.activeIr,
+            allowUnreached = provenUnreached)
             ?: return ReplayRoute(null, "The expected loaded JVM class and activation could not be verified for ${ir.label}.")
         ids.add(id)
     }
@@ -156,24 +159,40 @@ private fun signature(run: ReplayRun): List<Any> = listOf(
     run.observation.events.filter(ReplayEvent::terminal)
         .groupingBy { listOf(it.kind, it.id, it.outcome, it.detail) }.eachCount(),
     run.tests.groupingBy { listOf(it.id, it.outcome, it.failure, it.output) }.eachCount(),
+    run.observation.reach.observations.groupBy(ReplayVisit::worker).values
+        .groupingBy { worker -> worker.map { it.testId to it.detail } }.eachCount(),
 )
 
-private fun verifiedIrCalls(stage: Path, tests: Int, binaryClass: String, active: Boolean): String? {
+private fun verifiedIrCalls(
+    stage: Path,
+    runs: List<ReplayRun>,
+    binaryClass: String,
+    active: Boolean,
+    allowUnreached: Boolean,
+): String? {
     val ids = mutableSetOf<String>()
     var reached = false
-    for (index in 0 until tests) {
+    for ((index, run) in runs.withIndex()) {
         val binding = stage.resolve("ir-binding-$index.txt")
         if (!Files.isRegularFile(binding)) return null
         val mapped = Files.readAllLines(binding)
         if (mapped.size != 3 || mapped[1] != binaryClass) return null
         ids.add(mapped[0])
         val expected = listOf(binaryClass, mapped[2], mapped[0], active.toString())
-        val traces = Files.list(stage.resolve("task-$index")).use { paths ->
+        val capture = stage.resolve("task-$index")
+        val workerIds = run.observation.events.map(ReplayEvent::worker).toSet()
+        for (worker in workerIds) {
+            val owner = capture.resolve("ir-owner-$worker.txt")
+            if (!Files.isRegularFile(owner) || Files.readAllLines(owner).any { it != "$binaryClass\t${mapped[2]}" }) {
+                return null
+            }
+        }
+        val traces = Files.list(capture).use { paths ->
             paths.filter { it.fileName.toString().startsWith("ir-calls-") }
                 .flatMap { Files.readAllLines(it).stream() }.toList()
         }
         if (traces.any { it.split('\t') != expected }) return null
         reached = reached || traces.isNotEmpty()
     }
-    return ids.singleOrNull()?.takeIf { reached }
+    return ids.singleOrNull()?.takeIf { reached || allowUnreached }
 }

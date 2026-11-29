@@ -100,6 +100,7 @@ gradle.projectsEvaluated {
             new File(output, "ir-binding-${index}.txt").text =
                 [mutant.id, expectedClass, classes.path].join('\n')
             test.systemProperty 'komust.replay.irId', mutant.id
+            test.systemProperty 'komust.replay.irClass', expectedClass
             test.systemProperty 'komust.replay.irActive', active
             test.systemProperty 'komust.replay.irTrace', new File(output, "task-${index}").absolutePath
         }

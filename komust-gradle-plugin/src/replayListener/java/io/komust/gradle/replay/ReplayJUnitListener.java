@@ -23,6 +23,7 @@ public final class ReplayJUnitListener implements TestExecutionListener {
 
     @Override public void testPlanExecutionStarted(TestPlan plan) {
         write("PLAN", "", "", "STARTED", Runtime.version().toString(), "");
+        attestQualifiedClass();
     }
 
     @Override public void testPlanExecutionFinished(TestPlan plan) {
@@ -65,6 +66,23 @@ public final class ReplayJUnitListener implements TestExecutionListener {
             return origin == null || origin.getLocation() == null ? "" : origin.getLocation().toExternalForm();
         } catch (ClassNotFoundException | LinkageError | SecurityException unavailable) {
             return "";
+        }
+    }
+
+    private static void attestQualifiedClass() {
+        String name = System.getProperty("komust.replay.irClass");
+        if (name == null || DIRECTORY == null) return;
+        try {
+            var type = Class.forName(name, false, Thread.currentThread().getContextClassLoader());
+            var origin = type.getProtectionDomain().getCodeSource();
+            if (origin == null || origin.getLocation() == null) return;
+            var location = Path.of(origin.getLocation().toURI()).toRealPath();
+            Files.writeString(Path.of(DIRECTORY, "ir-owner-" + PID + ".txt"),
+                name + "\t" + location + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (ReflectiveOperationException | LinkageError | SecurityException | java.net.URISyntaxException unavailable) {
+            // The routing proof will reject a missing attestation.
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
         }
     }
 
