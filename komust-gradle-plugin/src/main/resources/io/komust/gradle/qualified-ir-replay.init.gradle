@@ -1,5 +1,7 @@
 import groovy.json.JsonSlurper
 import org.gradle.api.tasks.testing.Test
+import java.nio.charset.StandardCharsets
+import java.util.zip.ZipFile
 
 def output = new File(System.getProperty('komust.replay.capture'))
 def manifest = new File(System.getProperty('komust.replay.irManifest'))
@@ -11,6 +13,11 @@ def expectedToken = binding[3]
 def expectedClass = binding[4]
 def active = System.getProperty('komust.replay.irActive')
 def ownerPath = System.getProperty('komust.replay.irOwner')
+
+def containsGuard = { byte[] bytes, String id ->
+    def text = new String(bytes, StandardCharsets.ISO_8859_1)
+    text.contains(id) && text.contains('mutantActive')
+}
 
 gradle.projectsEvaluated {
     def root = gradle.rootProject
@@ -55,6 +62,29 @@ gradle.projectsEvaluated {
             def classFile = new File(classes, expectedClass.replace('.', '/') + '.class')
             if (!classFile.file) {
                 throw new GradleException("IR JVM class ${expectedClass} is missing from the ordinary compilation.")
+            }
+            def projectRoot = root.rootDir.canonicalFile.toPath()
+            def duplicate = test.classpath.files.find { candidate ->
+                def entry = candidate.canonicalFile
+                if (!entry.toPath().startsWith(projectRoot)) return false
+                if (entry.directory) {
+                    return owner.fileTree(entry).matching { include '**/*.class' }.files.any { file ->
+                        file.canonicalFile != classFile.canonicalFile && containsGuard(file.bytes, mutant.id)
+                    }
+                }
+                if (entry.file && entry.name.endsWith('.jar')) {
+                    return new ZipFile(entry).withCloseable { zip ->
+                        zip.entries().find { member ->
+                            member.name.endsWith('.class') && zip.getInputStream(member).withCloseable {
+                                containsGuard(it.bytes, mutant.id)
+                            }
+                        } != null
+                    }
+                }
+                false
+            }
+            if (duplicate != null) {
+                throw new GradleException("Duplicate IR activation ID ${mutant.id} in participating output ${duplicate.name}.")
             }
             new File(output, "ir-binding-${index}.txt").text =
                 [mutant.id, expectedClass, classes.path].join('\n')

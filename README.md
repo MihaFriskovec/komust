@@ -117,6 +117,9 @@ komust {
 
 ### Task options
 
+For authored Kotlin edits and verdicts from the consumer’s configured Gradle Test tasks, see
+[verified Kotlin/JVM mutation testing](docs/verified-mutation-testing.md).
+
 Per-run overrides on the `mutationTest` task:
 
 | Option | Description |
