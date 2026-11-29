@@ -138,7 +138,7 @@ internal class LiteralReplay(
         val rebuildScript = if (rebuildTasks.isEmpty()) null else scratchRoot.resolve("rebuild.gradle").also { script ->
             javaClass.getResourceAsStream("literal-rebuild.init.gradle")!!.use { Files.copy(it, script) }
         }
-        val irScript = irBinding?.let {
+        val irScript = irBinding?.takeIf { it.matchesSource(original) }?.let {
             scratchRoot.resolve("qualified-ir.gradle").also { script ->
                 javaClass.getResourceAsStream("qualified-ir-replay.init.gradle")!!.use { Files.copy(it, script) }
             }

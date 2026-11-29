@@ -13,7 +13,10 @@ internal data class IrReplayBinding(
     val token: String,
     val binaryClass: String,
     val kotlinVersion: String,
+    val sourceSha256: String,
 ) {
+    fun matchesSource(source: String): Boolean = sourceSha256 == sha256(source)
+
     fun commandArguments(script: Path, capture: Path, owner: String, active: Boolean): List<String> = listOf(
         "--init-script", script.toString(),
         "-Dkomust.replay.irOwner=$owner",
@@ -79,7 +82,7 @@ internal fun qualifiedIrRoute(
     if (kotlinVersion !in setOf("2.4.0", "2.4.21")) {
         return ReplayRoute(null, "Kotlin $kotlinVersion has no qualified IR replay.")
     }
-    val sha256 = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source.toByteArray()))
+    val sha256 = sha256(source)
     val qualified = matrix.singleOrNull {
         it.sourceSha256 == sha256 && it.original == edit.original && it.replacement == edit.replacement
     }
@@ -88,7 +91,7 @@ internal fun qualifiedIrRoute(
     }
     if (qualified != null) {
         return ReplayRoute(IrReplayBinding(edit.path, edit.startOffset, edit.endOffset, qualified.operator,
-            qualified.token, qualified.binaryClass, kotlinVersion), "Frozen matrix source and construct qualified on Kotlin $kotlinVersion.")
+            qualified.token, qualified.binaryClass, kotlinVersion, sha256), "Frozen matrix source and construct qualified on Kotlin $kotlinVersion.")
     }
 
     val file = edit.path.substringAfterLast('/').removeSuffix(".kt")
@@ -97,7 +100,7 @@ internal fun qualifiedIrRoute(
         ">=" in edit.original && edit.original.replace(">=", ">") == edit.replacement
     if (isQualifiedComparator) {
         return ReplayRoute(IrReplayBinding(edit.path, edit.startOffset, edit.endOffset, "relational", "REL_GE_TO_GT",
-            "fixture.${file}Kt", kotlinVersion), "Verified non-inline consumer comparator on Kotlin $kotlinVersion.")
+            "fixture.${file}Kt", kotlinVersion, sha256), "Verified non-inline consumer comparator on Kotlin $kotlinVersion.")
     }
 
     val reason = when {
@@ -109,6 +112,9 @@ internal fun qualifiedIrRoute(
     }
     return ReplayRoute(null, reason)
 }
+
+private fun sha256(source: String): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source.toByteArray()))
 
 internal fun verifyIrReplay(
     candidate: ReplayRoute,
