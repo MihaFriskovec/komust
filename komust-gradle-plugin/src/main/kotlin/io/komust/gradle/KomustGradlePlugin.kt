@@ -269,14 +269,15 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.sources.from(main.defaultSourceSet.kotlin)
         }
         val verifiedReport = project.layout.buildDirectory.file("komust/verified-report.json")
-        val prepareVerifiedReport = project.tasks.register("komustPrepareVerifiedReport") { task ->
-            task.doLast {
+        project.gradle.taskGraph.whenReady { graph ->
+            val taskPath = project.path.trimEnd(':') + ":" + MutationTestTask.NAME
+            if (!project.gradle.startParameter.isDryRun && graph.hasTask(taskPath) && mutationTest.get().verified.get()) {
                 initializeVerifiedCampaignReport(verifiedReport.get().asFile.toPath())
             }
         }
         mutationTest.configure { task ->
             task.dependsOn(project.provider {
-                if (task.verified.get()) listOf(prepareVerifiedReport, discovery.compileTaskProvider) else emptyList()
+                if (task.verified.get()) listOf(discover) else emptyList()
             })
         }
         discover.configure { discoverTask ->
@@ -294,7 +295,6 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             scope.since.set(discover.flatMap { it.since })
             scope.files.set(discover.flatMap { it.files })
             scope.scopeDocument.set(discover.flatMap { it.scopeDocument })
-            scope.mustRunAfter(prepareVerifiedReport)
             scope.outputs.upToDateWhen { false }
         }
         discovery.compileTaskProvider.configure { compile ->

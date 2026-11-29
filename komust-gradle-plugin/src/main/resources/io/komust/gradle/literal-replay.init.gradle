@@ -3,7 +3,7 @@ import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
 
 def captures = [:]
 def failedTasks = Collections.synchronizedList([])
-def output = new File(System.getProperty('komust.replay.capture'))
+def stageOutput = new File(System.getProperty('komust.replay.capture'))
 def budgeted = Boolean.getBoolean('komust.replay.testTimeout')
 gradle.projectsEvaluated {
     def paths = System.getProperty('komust.replay.testTasks').split(',')
@@ -16,7 +16,7 @@ gradle.projectsEvaluated {
         }
         if (precedingTest != null) test.mustRunAfter(precedingTest)
         precedingTest = test
-        def capture = new File(output, "task-${index}")
+        def capture = new File(stageOutput, "task-${index}")
         captures[test.path] = capture.canonicalFile.toPath()
         test.reports.junitXml.required.set(true)
         test.reports.junitXml.outputLocation.set(new File(capture, 'junit-xml'))
@@ -48,7 +48,7 @@ gradle.taskGraph.afterTask { task, state ->
 }
 
 gradle.buildFinished {
-    new File(output, 'failed-tasks').text = failedTasks.toList().sort().join('\n')
+    new File(stageOutput, 'failed-tasks').text = failedTasks.toList().sort().join('\n')
 }
 
 // All declared writes must stay within the copied build or the capture directories.
