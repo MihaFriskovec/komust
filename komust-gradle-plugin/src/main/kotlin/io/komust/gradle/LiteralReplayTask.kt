@@ -36,6 +36,16 @@ abstract class LiteralReplayTask : DefaultTask() {
     @Option(option = "test-tasks", description = "Ordered comma-separated paths of existing Gradle Test tasks.")
     fun selectTestTasks(value: String) = testTasks.set(value.split(','))
 
+    @get:Internal abstract val testPriority: Property<String>
+
+    @Option(option = "prioritize-test", description = "Try a test pattern in a declared task before running the full suites (TASK=PATTERN).")
+    fun selectTestPriority(value: String) = testPriority.set(value)
+
+    @get:Internal abstract val testTimeoutSeconds: Property<String>
+
+    @Option(option = "test-timeout-seconds", description = "Stop replay when a Gradle Test task exceeds this budget.")
+    fun selectTestTimeout(value: String) = testTimeoutSeconds.set(value)
+
     @get:Internal abstract val reachSite: Property<String>
 
     @Option(option = "reach-site", description = "Independently verified expression probe ID for the supplied edit.")
@@ -76,6 +86,18 @@ abstract class LiteralReplayTask : DefaultTask() {
         if (paths.isEmpty() || paths.any { !it.matches(pathPattern) } || paths.size != paths.toSet().size) {
             throw GradleException("Literal replay requires distinct existing Gradle Test paths via --test-task or --test-tasks.")
         }
+        val priority = testPriority.orNull?.let { value ->
+            val path = ":" + value.substringBefore('=').trim().removePrefix(":")
+            val pattern = value.substringAfter('=', "").trim()
+            if (path !in paths || pattern.isBlank() || pattern.startsWith('-')) {
+                throw GradleException("--prioritize-test requires a declared Gradle Test task and filter in TASK=PATTERN form.")
+            }
+            ReplayTestPriority(path, pattern)
+        }
+        val timeout = testTimeoutSeconds.orNull?.let { value ->
+            value.toIntOrNull()?.takeIf { it > 0 }
+                ?: throw GradleException("--test-timeout-seconds must be a positive integer.")
+        }
         val id = authoredEditId.orNull
         val edit = if (id == null) {
             explicitEdit()
@@ -93,10 +115,15 @@ abstract class LiteralReplayTask : DefaultTask() {
         try {
             val pending = ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Replay has not completed its original stage.",
                 cutoff = "The original test tasks have not finished.")
-            writeReplayReport(report, edit, paths, inputs, runs, pending)
-            val runner = LiteralReplay(root, scratch, paths, offline.get(),
+            writeReplayReport(report, edit, paths, inputs, runs, pending, priority, timeout)
+            val runner = LiteralReplay(
+                root, scratch, paths, offline.get(),
                 buildOutputs.get().map { File(it).canonicalFile.toPath() }.toSet() + setOf(output),
-                reachSite.orNull, rebuildTasks.get())
+                reachSite = reachSite.orNull,
+                rebuildTasks = rebuildTasks.get(),
+                testTimeoutSeconds = timeout,
+                priority = priority,
+            )
             runner.replay(edit, { replayInputs ->
                 inputs = replayInputs
                 val start = replayInputs.source.take(edit.startOffset)
@@ -112,7 +139,7 @@ abstract class LiteralReplayTask : DefaultTask() {
                 if (run.stage != ReplayStage.CONFIRMATION) logTests(run)
                 if (run.taskPath == paths.last()) {
                     val unfinished = GradleException("Replay has not completed after ${run.stage.label}.")
-                    writeReplayReport(report, edit, paths, inputs, runs, replayVerdict(edit, runs, unfinished))
+                    writeReplayReport(report, edit, paths, inputs, runs, replayVerdict(edit, runs, unfinished), priority, timeout)
                 }
             })
         } catch (failure: Exception) {
@@ -122,7 +149,7 @@ abstract class LiteralReplayTask : DefaultTask() {
             val interrupted = Thread.interrupted()
             try {
                 val verdict = replayVerdict(edit, runs, stopped)
-                writeReplayReport(report, edit, paths, inputs, runs, verdict)
+                writeReplayReport(report, edit, paths, inputs, runs, verdict, priority, timeout)
                 logger.lifecycle("komust: ${verdict.status}: ${verdict.reason}")
                 logger.lifecycle("komust: replay report → $report")
             } finally {

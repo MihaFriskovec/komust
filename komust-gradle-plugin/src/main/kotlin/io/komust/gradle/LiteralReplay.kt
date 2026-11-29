@@ -11,6 +11,10 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.Properties
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.io.path.extension
@@ -46,6 +50,7 @@ internal data class ReplayEdit(
 
 internal enum class ReplayStage(val label: String) {
     ORIGINAL("original"),
+    PRIORITY("priority"),
     LITERAL("literal"),
     CONFIRMATION("confirmation"),
     RESTORED("restored"),
@@ -71,6 +76,7 @@ internal data class ReplayRun(
     val log: Path,
     val observation: ReplayObservation,
     val rebuilds: List<ReplayRebuild>,
+    val cutoff: String? = null,
 ) {
     fun requireHealthyBaseline() {
         val reason = when {
@@ -89,6 +95,11 @@ internal data class ReplayRun(
 
 internal class ReplayBaselineException(message: String) : GradleException(message)
 
+internal data class ReplayTestPriority(val taskPath: String, val pattern: String)
+
+private class ReplayTimeoutException(stage: ReplayStage, val taskPath: String, seconds: Int) :
+    GradleException("Literal replay timed out after ${seconds}s in ${stage.label} $taskPath.")
+
 internal data class ReplayInputs(val source: String, val fingerprint: String, val wrapper: String)
 
 internal class LiteralReplay(
@@ -99,6 +110,8 @@ internal class LiteralReplay(
     private val buildOutputs: Set<Path> = setOf(projectRoot.resolve("build")),
     private val reachSite: String? = null,
     private val rebuildTasks: List<String> = emptyList(),
+    private val testTimeoutSeconds: Int? = null,
+    private val priority: ReplayTestPriority? = null,
 ) {
     fun replay(
         edit: ReplayEdit,
@@ -137,14 +150,16 @@ internal class LiteralReplay(
 
         val runs = mutableListOf<ReplayRun>()
         for (stage in ReplayStage.entries) {
+            val focused = priority.takeIf { stage == ReplayStage.PRIORITY }
+            if (stage == ReplayStage.PRIORITY && focused == null) continue
             if (stage == ReplayStage.CONFIRMATION && !needsConfirmation(runs)) continue
             val stageRoot = scratchRoot.resolve(stage.label)
             val project = stageRoot.resolve("project")
             copyTree(snapshot, project)
-            if (stage == ReplayStage.LITERAL || stage == ReplayStage.CONFIRMATION) {
+            if (stage == ReplayStage.LITERAL || stage == ReplayStage.CONFIRMATION || focused != null) {
                 Files.writeString(project.resolve(snapshot.relativize(source)), replacement)
             }
-            runTests(stage, stageRoot, project, initScript, rebuildScript, listener, edit.witnessFingerprint()) { run ->
+            runTests(stage, stageRoot, project, initScript, rebuildScript, listener, edit.witnessFingerprint(), focused) { run ->
                 runs.add(run)
                 observe(run)
             }
@@ -172,9 +187,11 @@ internal class LiteralReplay(
         rebuildScript: Path?,
         listener: Path,
         witnessFingerprint: String,
+        focused: ReplayTestPriority?,
         observe: (ReplayRun) -> Unit,
     ) {
-        val captures = testTasks.indices.map { Files.createDirectory(stageRoot.resolve("task-$it")) }
+        val paths = if (focused == null) testTasks else listOf(focused.taskPath)
+        val captures = paths.indices.map { Files.createDirectory(stageRoot.resolve("task-$it")) }
         val output = stageRoot.resolve("gradle.log")
         val command = buildList {
             add("./gradlew")
@@ -184,14 +201,16 @@ internal class LiteralReplay(
                 addAll(listOf("--init-script", rebuildScript.toString(), "-Dkomust.replay.rebuildTasks=${rebuildTasks.joinToString(",")}"))
             }
             if (offline) add("--offline")
-            add("-Dkomust.replay.testTasks=${testTasks.joinToString(",")}")
+            add("-Dkomust.replay.testTasks=${paths.joinToString(",")}")
             add("-Dkomust.replay.capture=$stageRoot")
             add("-Dkomust.replay.listener=$listener")
+            if (testTimeoutSeconds != null) add("-Dkomust.replay.testTimeout=true")
             if (reachSite != null) {
                 add("-Dkomust.replay.reachSite=$reachSite")
                 add("-Dkomust.replay.reachEdit=$witnessFingerprint")
             }
-            addAll(testTasks)
+            addAll(paths)
+            if (focused != null) addAll(listOf("--tests", focused.pattern))
         }
         val execution = runCatching {
             val process = ProcessBuilder(command)
@@ -202,17 +221,20 @@ internal class LiteralReplay(
             val shutdown = Thread { stopReplayProcess(process) }
             Runtime.getRuntime().addShutdownHook(shutdown)
             try {
-                process.waitFor()
+                awaitReplayProcess(process, stage, paths.zip(captures))
             } catch (interrupted: InterruptedException) {
                 stopReplayProcess(process)
+                Thread.interrupted() // Read partial evidence before restoring the cancellation.
                 throw GradleException("Literal replay interrupted during ${stage.label}.", interrupted)
             } finally {
                 runCatching { Runtime.getRuntime().removeShutdownHook(shutdown) }
             }
         }
         val status = execution.getOrDefault(-1)
+        val stopped = execution.exceptionOrNull()
+        val timeout = stopped as? ReplayTimeoutException
         val rebuilds = readReplayRebuilds(stageRoot, rebuildTasks)
-        testTasks.zip(captures).forEach { (taskPath, capture) ->
+        paths.zip(captures).forEach { (taskPath, capture) ->
             val observation = readReplayObservation(capture, reachSite, witnessFingerprint)
             val tests = readReplayTests(capture.resolve("junit-xml"))
             val metadata = capture.resolve("metadata.txt")
@@ -222,14 +244,39 @@ internal class LiteralReplay(
                 Files.exists(capture.resolve("task-completed")) -> 0
                 else -> status
             }
+            val cutoff = timeout?.takeIf { it.taskPath == taskPath }?.message
             observe(ReplayRun(stage, taskPath, project, taskExitCode, status, tests,
-                if (Files.isRegularFile(metadata)) Files.readString(metadata) else "", output, observation, rebuilds))
+                if (Files.isRegularFile(metadata)) Files.readString(metadata) else "", output, observation, rebuilds, cutoff))
         }
-        if (execution.exceptionOrNull()?.cause is InterruptedException) Thread.currentThread().interrupt()
+        if (stopped?.cause is InterruptedException) Thread.currentThread().interrupt()
+        if (focused != null && timeout != null) return
         execution.getOrThrow()
         if (status < 0 || status >= 128) {
             throw GradleException("Literal replay interrupted during ${stage.label} (wrapper exit $status).")
         }
+    }
+
+    private fun awaitReplayProcess(
+        process: Process,
+        stage: ReplayStage,
+        captures: List<Pair<String, Path>>,
+    ): Int {
+        val seconds = testTimeoutSeconds ?: return process.waitFor()
+        val budget = TimeUnit.SECONDS.toNanos(seconds.toLong())
+        val starts = mutableMapOf<Path, Long>()
+        while (!process.waitFor(50, TimeUnit.MILLISECONDS)) {
+            val now = System.nanoTime()
+            for ((taskPath, capture) in captures) {
+                if (Files.exists(capture.resolve("test-started")) && !Files.exists(capture.resolve("test-finished"))) {
+                    val started = starts.getOrPut(capture) { now }
+                    if (now - started >= budget && !Files.exists(capture.resolve("test-finished"))) {
+                        stopReplayProcess(process)
+                        throw ReplayTimeoutException(stage, taskPath, seconds)
+                    }
+                }
+            }
+        }
+        return process.exitValue()
     }
 }
 
@@ -237,6 +284,16 @@ private fun stopReplayProcess(process: Process) {
     val descendants = process.descendants().use { it.toList() }
     descendants.asReversed().forEach { it.destroyForcibly() }
     process.destroyForcibly()
+    val stopped = CompletableFuture.allOf(*(descendants + process.toHandle()).map { it.onExit() }.toTypedArray())
+    try {
+        stopped.get(2, TimeUnit.SECONDS)
+    } catch (_: TimeoutException) {
+        // Give the killed test JVMs time to release their captured output before reading it.
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+    } catch (_: ExecutionException) {
+        // A process may already have been reaped when its exit future was registered.
+    }
 }
 
 private fun copyTree(

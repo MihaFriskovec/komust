@@ -1,7 +1,8 @@
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
 
-def captures = []
+def captures = [:]
+def budgeted = Boolean.getBoolean('komust.replay.testTimeout')
 gradle.projectsEvaluated {
     def paths = System.getProperty('komust.replay.testTasks').split(',')
     def output = new File(System.getProperty('komust.replay.capture'))
@@ -15,7 +16,7 @@ gradle.projectsEvaluated {
         if (precedingTest != null) test.mustRunAfter(precedingTest)
         precedingTest = test
         def capture = new File(output, "task-${index}")
-        captures.add(capture.canonicalFile.toPath())
+        captures[test.path] = capture.canonicalFile.toPath()
         test.reports.junitXml.required.set(true)
         test.reports.junitXml.outputLocation.set(new File(capture, 'junit-xml'))
         test.reports.junitXml.outputPerTestCase = true
@@ -26,6 +27,7 @@ gradle.projectsEvaluated {
             test.systemProperty 'komust.replay.reachEdit', System.getProperty('komust.replay.reachEdit', '')
         }
         test.doFirst {
+            if (budgeted) new File(capture, 'test-started').createNewFile()
             new File(capture, 'metadata.txt').text = [
                 "Gradle=${gradle.gradleVersion}",
                 "test JDK=${test.javaLauncher.get().metadata.javaRuntimeVersion}",
@@ -35,6 +37,13 @@ gradle.projectsEvaluated {
         test.doLast {
             new File(capture, 'task-completed').createNewFile()
         }
+    }
+}
+
+if (budgeted) {
+    gradle.taskGraph.afterTask { task, state ->
+        def capture = captures[task.path]
+        if (capture != null) capture.resolve('test-finished').toFile().createNewFile()
     }
 }
 
@@ -48,7 +57,7 @@ gradle.taskGraph.whenReady { graph ->
         }
         task.outputs.files.files.each { file ->
             def output = file.canonicalFile.toPath()
-            if (output == root || (!output.startsWith(root) && !captures.any { output == it.resolve('junit-xml') })) {
+            if (output == root || (!output.startsWith(root) && !captures.values().any { output == it.resolve('junit-xml') })) {
                 throw new GradleException("Literal replay refuses an output of ${task.path} outside the isolated project: ${output}")
             }
         }

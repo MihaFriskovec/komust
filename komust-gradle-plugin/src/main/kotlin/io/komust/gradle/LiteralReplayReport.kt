@@ -24,7 +24,11 @@ internal data class ReplayVerdict(
 )
 
 internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exception?): ReplayVerdict {
-    val incomplete = runs.firstNotNullOfOrNull { run ->
+    val interrupted = stopped != null && stopped !is ReplayBaselineException
+    val requiredRuns = runs.filter { run ->
+        run.stage != ReplayStage.PRIORITY && !(run.stage == ReplayStage.RESTORED && interrupted)
+    }
+    val incomplete = requiredRuns.firstNotNullOfOrNull { run ->
         run.rebuilds.filter { !it.completed || (it.module == edit.module && it.status == "NO_SOURCES") }
             // An upstream failure can prevent several downstream tasks from running.
             .minByOrNull { rebuild ->
@@ -58,7 +62,7 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
     val confirmation = runs.filter { it.stage == ReplayStage.CONFIRMATION }
     val restored = runs.filter { it.stage == ReplayStage.RESTORED }
     val diagnostic = literal.firstOrNull()?.log?.let(::compilerDiagnostic)
-    val cutoff = stopped?.message?.substringBefore('\n') ?: (literal + confirmation)
+    val cutoff = stopped?.message?.substringBefore('\n') ?: (literal + confirmation + restored)
         .firstOrNull { !it.observation.complete }
         ?.let { "${it.stage.label} ${it.taskPath} did not produce a complete JUnit Platform trace" }
 
@@ -72,16 +76,20 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
     val confirmedFailures = confirmation.flatMap { it.triplets() }
         .filter { it.second.outcome == "FAILED" }
         .associate { (run, event) -> (run.taskPath to event.id) to event.detail }
-    val baselinePasses = original.flatMap { it.triplets() }
+    val baselinePasses = original.filter { it.exitCode == 0 && it.observation.complete }.flatMap { it.triplets() }
         .filter { it.second.outcome == "PASSED" }
         .map { (run, event) -> run.taskPath to event.id }.toSet()
-    val restoredPasses = restored.flatMap { it.triplets() }
-        .filter { it.second.outcome == "PASSED" }
-        .map { (run, event) -> run.taskPath to event.id }.toSet()
+    val restoredEvents = restored.flatMap { it.triplets() }
+        .groupBy({ (run, event) -> run.taskPath to event.id }, { (_, event) -> event })
+    val restoredTraces = restored.associateBy { it.taskPath }
     val killingEvent = literal.flatMap { it.triplets() }.firstOrNull { (run, event) ->
         val key = run.taskPath to event.id
+        val restoredOutcomes = restoredEvents[key].orEmpty()
+        // An incomplete restored trace can lack this event. A contrary outcome still defeats attribution.
+        val consistentRestore = restoredOutcomes.all { it.outcome == "PASSED" } &&
+            (restoredOutcomes.isNotEmpty() || (cutoff != null && restoredTraces[run.taskPath]?.observation?.complete != true))
         event.outcome == "FAILED" && event.detail.isNotBlank() && key in baselinePasses &&
-            (restored.isEmpty() || key in restoredPasses) && confirmedFailures[key] == event.detail
+            consistentRestore && confirmedFailures[key] == event.detail
     }
     if (killingEvent != null) {
         val (run, event) = killingEvent
@@ -89,7 +97,7 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
     }
 
     val healthyOriginal = original.isNotEmpty() && original.size == restored.size &&
-        original.all { it.observation.complete }
+        (original + restored).all { it.exitCode == 0 && it.observation.complete }
     if (cutoff != null || !healthyOriginal || original.inventory() != restored.inventory()) {
         return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "The original and restored opportunities could not be verified.", cutoff)
     }
@@ -133,6 +141,8 @@ internal fun writeReplayReport(
     inputs: ReplayInputs?,
     runs: List<ReplayRun>,
     verdict: ReplayVerdict,
+    priority: ReplayTestPriority? = null,
+    testTimeoutSeconds: Int? = null,
 ) {
     val report = buildJsonObject {
         put("schemaVersion", 1)
@@ -147,6 +157,11 @@ internal fun writeReplayReport(
             put("replacement", edit.replacement)
         })
         put("tasks", buildJsonArray { paths.forEach { add(it) } })
+        put("priority", if (priority == null) JsonNull else buildJsonObject {
+            put("taskPath", priority.taskPath)
+            put("pattern", priority.pattern)
+        })
+        if (testTimeoutSeconds != null) put("testTimeoutSeconds", testTimeoutSeconds)
         put("inputsSha256", inputs?.fingerprint)
         put("wrapper", inputs?.wrapper)
         put("verdict", buildJsonObject {
@@ -163,6 +178,7 @@ internal fun writeReplayReport(
                 put("exitCode", run.exitCode)
                 put("wrapperExitCode", run.wrapperExitCode)
                 put("complete", run.observation.complete)
+                put("cutoff", run.cutoff)
                 put("metadata", run.metadata)
                 put("rebuilds", buildJsonArray {
                     run.rebuilds.forEach { rebuild -> add(buildJsonObject {
