@@ -90,7 +90,7 @@ internal fun qualifiedIrRoute(
         return ReplayRoute(null, "Whole Elvis fallback replay requires experimental operator opt-in.")
     }
     if (qualified != null) {
-        return ReplayRoute(IrReplayBinding(edit.path, edit.startOffset, edit.endOffset, qualified.operator,
+        return ReplayRoute(IrReplayBinding(edit.replayPath, edit.startOffset, edit.endOffset, qualified.operator,
             qualified.token, qualified.binaryClass, kotlinVersion, sha256), "Frozen matrix source and construct qualified on Kotlin $kotlinVersion.")
     }
 
@@ -99,7 +99,7 @@ internal fun qualifiedIrRoute(
         edit.original.count { it == '>' } == 1 && edit.original.count { it == '=' } == 1 &&
         ">=" in edit.original && edit.original.replace(">=", ">") == edit.replacement
     if (isQualifiedComparator) {
-        return ReplayRoute(IrReplayBinding(edit.path, edit.startOffset, edit.endOffset, "relational", "REL_GE_TO_GT",
+        return ReplayRoute(IrReplayBinding(edit.replayPath, edit.startOffset, edit.endOffset, "relational", "REL_GE_TO_GT",
             "fixture.${file}Kt", kotlinVersion, sha256), "Verified non-inline consumer comparator on Kotlin $kotlinVersion.")
     }
 

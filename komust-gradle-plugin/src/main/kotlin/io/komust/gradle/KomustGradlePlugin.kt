@@ -371,10 +371,8 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                     add(SubpluginOption("projectDir", project.projectDir.absolutePath))
                 }
 
-                extension.operators.disabled.get().takeIf { it.isNotEmpty() }
-                    ?.let { add(SubpluginOption("disabledOperators", it.joinToString(","))) }
-                extension.operators.enabled.get().takeIf { it.isNotEmpty() }
-                    ?.let { add(SubpluginOption("enabledOperators", it.joinToString(","))) }
+                extension.operators.disabled.get().forEach { add(SubpluginOption("disabledOperators", it)) }
+                extension.operators.enabled.get().forEach { add(SubpluginOption("enabledOperators", it)) }
                 if (extension.operators.experimental.getOrElse(false)) {
                     add(SubpluginOption("experimentalTier", "true"))
                 }

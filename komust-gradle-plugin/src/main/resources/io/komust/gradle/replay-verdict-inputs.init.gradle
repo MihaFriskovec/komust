@@ -6,6 +6,7 @@ import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
 
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 
 // Retain only hashes. In particular, environment variables and system properties can contain secrets.
@@ -19,6 +20,7 @@ def fileContent = { File file ->
     }
     digest.digest().encodeHex().toString()
 }
+def permissions = { File file -> PosixFilePermissions.toString(Files.getPosixFilePermissions(file.toPath())) }
 
 gradle.projectsEvaluated {
     def paths = System.getProperty('komust.replay.testTasks').split(',') as List
@@ -42,12 +44,13 @@ gradle.projectsEvaluated {
             }
             files[canonical] = [
                 key,
-                !canonical.exists() ? 'missing' : canonical.isFile() ? fileContent(canonical) : Files.walk(canonical.toPath()).withCloseable { tree ->
+                !canonical.exists() ? 'missing' : permissions(canonical),
+                !canonical.exists() ? null : canonical.isFile() ? fileContent(canonical) : Files.walk(canonical.toPath()).withCloseable { tree ->
                     tree.sorted().map { path ->
                         if (Files.isSymbolicLink(path)) throw new IllegalArgumentException("Symbolic link in declared file input")
-                        if (Files.isDirectory(path)) return [canonical.toPath().relativize(path).toString(), 'directory']
+                        if (Files.isDirectory(path)) return [canonical.toPath().relativize(path).toString(), permissions(path.toFile()), 'directory']
                         if (!Files.isRegularFile(path)) throw new IllegalArgumentException("Special file in declared input")
-                        [canonical.toPath().relativize(path).toString(), fileContent(path.toFile())]
+                        [canonical.toPath().relativize(path).toString(), permissions(path.toFile()), fileContent(path.toFile())]
                     }.toList().with { sha(JsonOutput.toJson(it).getBytes('UTF-8')) }
                 }
             ]

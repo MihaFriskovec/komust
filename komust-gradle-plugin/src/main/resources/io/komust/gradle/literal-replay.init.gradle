@@ -2,10 +2,11 @@ import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
 
 def captures = [:]
+def failedTasks = Collections.synchronizedList([])
+def output = new File(System.getProperty('komust.replay.capture'))
 def budgeted = Boolean.getBoolean('komust.replay.testTimeout')
 gradle.projectsEvaluated {
     def paths = System.getProperty('komust.replay.testTasks').split(',')
-    def output = new File(System.getProperty('komust.replay.capture'))
     def listener = new File(System.getProperty('komust.replay.listener'))
     Test precedingTest = null
     paths.eachWithIndex { path, index ->
@@ -34,17 +35,20 @@ gradle.projectsEvaluated {
                 "test runtime=${test.classpath.files*.name.findAll { it.startsWith('junit-') || it.startsWith('kotlin-stdlib-') }.sort().join(', ')}",
             ].join('\n')
         }
-        test.doLast {
-            new File(capture, 'task-completed').createNewFile()
-        }
     }
 }
 
-if (budgeted) {
-    gradle.taskGraph.afterTask { task, state ->
-        def capture = captures[task.path]
-        if (capture != null) capture.resolve('test-finished').toFile().createNewFile()
+gradle.taskGraph.afterTask { task, state ->
+    if (state.failure != null) failedTasks.add(task.path)
+    def capture = captures[task.path]
+    if (capture != null) {
+        if (state.failure == null && !state.skipped) capture.resolve('task-completed').toFile().createNewFile()
+        if (budgeted) capture.resolve('test-finished').toFile().createNewFile()
     }
+}
+
+gradle.buildFinished {
+    new File(output, 'failed-tasks').text = failedTasks.toList().sort().join('\n')
 }
 
 // All declared writes must stay within the copied build or the capture directories.

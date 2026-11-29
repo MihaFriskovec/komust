@@ -115,7 +115,7 @@ abstract class LiteralReplayTask : DefaultTask() {
             readAuthoredReplayEdit(authoredCatalog.get().asFile.toPath(), id, root)
         }
         val initialRoute = if (qualifiedIr.getOrElse(false)) {
-            val source = root.resolve(edit.path).normalize()
+            val source = root.resolve(edit.replayPath).normalize()
             if (!source.startsWith(root) || !Files.isRegularFile(source)) {
                 throw GradleException("Qualified replay requires a source inside the isolated build: ${edit.path}")
             }

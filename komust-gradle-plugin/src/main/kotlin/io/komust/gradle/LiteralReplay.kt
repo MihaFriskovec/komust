@@ -8,6 +8,7 @@ import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption.COPY_ATTRIBUTES
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.Properties
@@ -28,6 +29,7 @@ internal data class ReplayEdit(
     val authoredId: String? = null,
     val module: String,
     val declaration: String? = null,
+    val replayPath: String = path,
 ) {
     // An external witness must identify both the expression and this exact patch.
     fun witnessFingerprint(): String =
@@ -81,9 +83,11 @@ internal data class ReplayRun(
     val observation: ReplayObservation,
     val rebuilds: List<ReplayRebuild>,
     val cutoff: String? = null,
+    val failedTasks: Set<String> = emptySet(),
 ) {
     fun requireHealthyBaseline() {
         val reason = when {
+            cutoff != null -> cutoff
             exitCode != 0 -> "Gradle exited with $exitCode"
             tests.any { it.outcome == ReplayTestOutcome.FAILED } ||
                 observation.events.any { it.outcome == "FAILED" } -> "the task reported a test failure"
@@ -93,15 +97,15 @@ internal data class ReplayRun(
             else -> return
         }
         throw ReplayBaselineException("Replay stopped: ${stage.label} baseline is unhealthy: $reason " +
-            "($taskPath).\n${Files.readString(log)}")
+            "($taskPath).\n${Files.readString(log)}", cutoff)
     }
 }
 
-internal class ReplayBaselineException(message: String) : GradleException(message)
+internal class ReplayBaselineException(message: String, val cutoff: String? = null) : GradleException(message)
 
 internal data class ReplayTestPriority(val taskPath: String, val pattern: String)
 
-private class ReplayTimeoutException(stage: ReplayStage, val taskPath: String, seconds: Int) :
+internal class ReplayTimeoutException(stage: ReplayStage, val taskPath: String, seconds: Int) :
     GradleException("Literal replay timed out after ${seconds}s in ${stage.label} $taskPath.")
 
 internal data class ReplayInputs(val source: String, val fingerprint: String, val wrapper: String)
@@ -155,7 +159,7 @@ internal class LiteralReplay(
         if (!Files.isRegularFile(wrapper) || !Files.isExecutable(wrapper)) {
             throw GradleException("Literal replay requires an executable consumer wrapper at ${projectRoot.resolve("gradlew")}.")
         }
-        val relativeSource = Path.of(edit.path)
+        val relativeSource = Path.of(edit.replayPath)
         val source = snapshot.resolve(relativeSource).normalize()
         if (relativeSource.isAbsolute || !source.startsWith(snapshot) || !Files.isRegularFile(source) ||
             source.extension != "kt"
@@ -188,11 +192,17 @@ internal class LiteralReplay(
                 javaClass.getResourceAsStream("replay-verdict-inputs.init.gradle")!!.use { Files.copy(it, script) }
             }
         }
-        val snapshotKey = replaySha256(listOf(
-            snapshotFingerprint, reachSite, offline, maxWorkers, testTasks, rebuildTasks,
-            fingerprint(initScript.parent, setOf(snapshot)),
-            projectProperties.toSortedMap().entries.joinToString("") { (key, value) -> "${key.length}:$key${value.length}:$value" },
-        ).joinToString("\u0000"))
+        val snapshotKey = verdictInputs?.let {
+            // Files are copied with their attributes. A content-only proof could reuse a verdict
+            // after an executable input changes mode, without running the task that uses it.
+            runCatching {
+                replaySha256(listOf(
+                    fingerprint(snapshot, includePermissions = true), reachSite, offline, maxWorkers, testTasks, rebuildTasks,
+                    fingerprint(initScript.parent, setOf(snapshot)),
+                    projectProperties.toSortedMap().entries.map { (key, value) -> "${key.length}:$key${value.length}:$value" },
+                ).joinToString("\u0000"))
+            }.getOrNull()
+        }
         val editKey = edit.witnessFingerprint()
         fun prepareStage(stage: ReplayStage): Path {
             val stageRoot = scratchRoot.resolve(stage.label)
@@ -204,7 +214,7 @@ internal class LiteralReplay(
             return project
         }
 
-        if (verdictInputs != null && cache.mayReuse(editKey, snapshotKey) == true) {
+        if (verdictInputs != null && snapshotKey != null && cache.mayReuse(editKey, snapshotKey) == true) {
             val verified = runCatching {
                 for (stage in listOf(ReplayStage.ORIGINAL, ReplayStage.LITERAL)) {
                     val project = prepareStage(stage)
@@ -234,18 +244,20 @@ internal class LiteralReplay(
                 checkNotNull(irBinding).commandArguments(checkNotNull(irScript), project.parent, edit.module, stage.activeIr)
             } else emptyList()
             runTests(stage, project.parent, project, initScript, rebuildScript, listener, editKey,
-                focused, verdictInputs, false, irArguments) { run ->
+                focused, verdictInputs.takeIf { snapshotKey != null }, false, irArguments) { run ->
                 runs.add(run)
                 observe(run)
             }
             if (stage == ReplayStage.ORIGINAL || stage == ReplayStage.RESTORED) {
                 val baseline = runs.filter { it.stage == stage }
-                val failed = baseline.firstOrNull { it.exitCode != 0 || it.observation.events.any { event -> event.outcome == "FAILED" } }
+                val failed = baseline.firstOrNull {
+                    it.cutoff != null || it.exitCode != 0 || it.observation.events.any { event -> event.outcome == "FAILED" }
+                }
                 if (failed != null) failed.requireHealthyBaseline()
                 baseline.forEach(ReplayRun::requireHealthyBaseline)
             }
         }
-        return ReplayResult(proof = verdictInputs?.let { verdictInputProof(snapshotKey) })
+        return ReplayResult(proof = snapshotKey?.let(::verdictInputProof))
     }
 
     private fun verdictInputProof(snapshotKey: String): String? {
@@ -336,19 +348,36 @@ internal class LiteralReplay(
         val stopped = execution.exceptionOrNull()
         val timeout = stopped as? ReplayTimeoutException
         val rebuilds = readReplayRebuilds(stageRoot, rebuildTasks)
-        paths.zip(captures).forEach { (taskPath, capture) ->
-            val observation = readReplayObservation(capture, reachSite, witnessFingerprint)
-            val tests = readReplayTests(capture.resolve("junit-xml"))
+        val failureLog = stageRoot.resolve("failed-tasks")
+        val failedTasks = if (Files.isRegularFile(failureLog)) Files.readAllLines(failureLog).toSet() else emptySet()
+        val observations = captures.map { readReplayObservation(it, reachSite, witnessFingerprint) }
+        val testResults = captures.map { readReplayTests(it.resolve("junit-xml")) }
+        val failedTestTasks = paths.indices.filter { index ->
+            observations[index].events.any { it.outcome == "FAILED" } ||
+                testResults[index].any { it.outcome == ReplayTestOutcome.FAILED }
+        }.mapTo(mutableSetOf()) { paths[it] }
+        val remainingFailures = failedTasks - failedTestTasks
+        val wrapperCutoff = if (stopped == null && status != 0 &&
+            (failedTasks.isEmpty() || remainingFailures.isNotEmpty())
+        ) {
+            "${stage.label} wrapper exit $status without an eligible test failure explaining every failure" +
+                remainingFailures.sorted().joinToString(prefix = " (", postfix = ")").takeIf {
+                    remainingFailures.isNotEmpty()
+                }.orEmpty()
+        } else null
+        paths.zip(captures).forEachIndexed { index, (taskPath, capture) ->
+            val observation = observations[index]
+            val tests = testResults[index]
             val metadata = capture.resolve("metadata.txt")
             val taskExitCode = when {
-                observation.events.any { it.outcome == "FAILED" } ||
-                    tests.any { it.outcome == ReplayTestOutcome.FAILED } -> status.takeUnless { it == 0 } ?: 1
+                taskPath in failedTestTasks || taskPath in failedTasks -> status.takeUnless { it == 0 } ?: 1
                 Files.exists(capture.resolve("task-completed")) -> 0
                 else -> status
             }
-            val cutoff = timeout?.takeIf { it.taskPath == taskPath }?.message
+            val cutoff = timeout?.takeIf { it.taskPath == taskPath }?.message ?: wrapperCutoff
             observe(ReplayRun(stage, taskPath, project, taskExitCode, status, tests,
-                if (Files.isRegularFile(metadata)) Files.readString(metadata) else "", output, observation, rebuilds, cutoff))
+                if (Files.isRegularFile(metadata)) Files.readString(metadata) else "", output, observation, rebuilds,
+                cutoff, failedTasks))
         }
         if (stopped?.cause is InterruptedException) Thread.currentThread().interrupt()
         if (focused != null && timeout != null) return
@@ -427,7 +456,7 @@ private fun copyTree(
     })
 }
 
-private fun fingerprint(root: Path, excludes: Set<Path> = emptySet()): String {
+private fun fingerprint(root: Path, excludes: Set<Path> = emptySet(), includePermissions: Boolean = false): String {
     val digest = MessageDigest.getInstance("SHA-256")
     val hashFile = MessageDigest.getInstance("SHA-256")
     Files.walk(root).use { paths ->
@@ -435,6 +464,9 @@ private fun fingerprint(root: Path, excludes: Set<Path> = emptySet()): String {
             .sorted().forEach { path ->
             digest.update(root.relativize(path).toString().toByteArray())
             digest.update(0)
+            if (includePermissions) {
+                digest.update(PosixFilePermissions.toString(Files.getPosixFilePermissions(path)).toByteArray())
+            }
             Files.newInputStream(path).use { stream ->
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 var count = stream.read(buffer)

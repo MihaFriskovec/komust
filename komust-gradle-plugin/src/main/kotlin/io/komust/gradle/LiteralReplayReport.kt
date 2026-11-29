@@ -7,6 +7,7 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -25,7 +26,12 @@ internal data class ReplayVerdict(
 )
 
 internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exception?): ReplayVerdict {
-    val interrupted = stopped != null && stopped !is ReplayBaselineException
+    if (stopped is ReplayBaselineException && runs.none { it.stage == ReplayStage.RESTORED }) {
+        return ReplayVerdict(ReplayStatus.BASELINE_FAILED, stopped.message.orEmpty().substringBefore('\n'),
+            cutoff = stopped.cutoff)
+    }
+
+    val interrupted = stopped != null
     val requiredRuns = runs.filter { run ->
         !run.stage.ir && run.stage != ReplayStage.PRIORITY && !(run.stage == ReplayStage.RESTORED && interrupted)
     }
@@ -41,39 +47,30 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
             }
             ?.let { run to it }
     }
+    val literal = runs.filter { it.stage == ReplayStage.LITERAL }
+    val diagnostic = literal.firstNotNullOfOrNull { compilerDiagnostic(it, edit) }
+    if (diagnostic != null) {
+        return ReplayVerdict(ReplayStatus.INVALID, "The Kotlin compiler rejected the literal edit at ${edit.path}: $diagnostic")
+    }
     if (incomplete != null) {
         val (run, rebuild) = incomplete
-        val diagnostic = if (run.stage == ReplayStage.LITERAL && rebuild.module == edit.module) {
-            compilerDiagnostic(run.log)?.takeIf { diagnostic -> diagnostic.contains("/${edit.path}:") }
-        } else null
-        if (diagnostic != null) {
-            return ReplayVerdict(ReplayStatus.INVALID, "The Kotlin compiler rejected the literal edit at ${edit.path}: $diagnostic")
-        }
         val reason = "${run.stage.label} ${rebuild.module} (${rebuild.taskPath}): ${rebuild.reason}"
         return ReplayVerdict(ReplayStatus.INCONCLUSIVE, "Required JVM recompilation was incomplete. $reason", cutoff = reason,
             taskPath = rebuild.taskPath)
     }
 
-    if (stopped is ReplayBaselineException) {
-        return ReplayVerdict(ReplayStatus.BASELINE_FAILED, stopped.message.orEmpty().substringBefore('\n'))
-    }
-
     val original = runs.filter { it.stage == ReplayStage.ORIGINAL }
-    val literal = runs.filter { it.stage == ReplayStage.LITERAL }
     val confirmation = runs.filter { it.stage == ReplayStage.CONFIRMATION }
     val restored = runs.filter { it.stage == ReplayStage.RESTORED }
-    val diagnostic = literal.firstOrNull()?.log?.let(::compilerDiagnostic)
-    val cutoff = stopped?.message?.substringBefore('\n') ?: (literal + confirmation + restored)
-        .firstOrNull { !it.observation.complete }
+    val mutationRuns = literal + confirmation + restored
+    val cutoff = stopped?.message?.substringBefore('\n')
+        ?: mutationRuns.firstNotNullOfOrNull { it.cutoff }
+        ?: mutationRuns.firstOrNull { !it.observation.complete }
         ?.let { "${it.stage.label} ${it.taskPath} did not produce a complete JUnit Platform trace" }
 
     if (stopped == null && original.any { it.observation.events.isEmpty() && it.tests.isNotEmpty() }) {
         return ReplayVerdict(ReplayStatus.UNSUPPORTED, "A declared task does not expose JUnit Platform leaf and container events.")
     }
-    if (stopped == null && diagnostic != null && literal.none { it.observation.events.isNotEmpty() }) {
-        return ReplayVerdict(ReplayStatus.INVALID, "The Kotlin compiler rejected the literal edit at ${edit.path}: $diagnostic")
-    }
-
     val confirmedFailures = confirmation.flatMap { it.triplets() }
         .filter { it.second.outcome == "FAILED" }
         .associate { (run, event) -> (run.taskPath to event.id) to event.detail }
@@ -95,6 +92,11 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
     if (killingEvent != null) {
         val (run, event) = killingEvent
         return ReplayVerdict(ReplayStatus.KILLED, event.detail, cutoff, run.taskPath, event.id)
+    }
+
+    if (stopped is ReplayBaselineException) {
+        return ReplayVerdict(ReplayStatus.BASELINE_FAILED, stopped.message.orEmpty().substringBefore('\n'),
+            cutoff = stopped.cutoff)
     }
 
     val healthyOriginal = original.isNotEmpty() && original.size == restored.size &&
@@ -128,10 +130,23 @@ private fun List<ReplayRun>.matches(baseline: List<ReplayRun>): Boolean =
 private fun List<ReplayRun>.provesReach(): Boolean =
     all { it.observation.reach.visits != null } && any { (it.observation.reach.visits ?: 0) > 0 }
 
-private fun compilerDiagnostic(log: Path): String? {
-    if (!Files.isRegularFile(log)) return null
-    return Files.lines(log).use { lines ->
-        lines.filter { it.startsWith("e: ") && it.contains(".kt:") }.findFirst().orElse(null)
+private val kotlinDiagnostic = Regex("^e: (.+?\\.kt):[0-9]+(?::[0-9]+)?(?:\\s|$).*")
+
+private fun compilerDiagnostic(run: ReplayRun, edit: ReplayEdit): String? {
+    val task = edit.module.trimEnd(':') + ":compileKotlin"
+    if (task !in run.failedTasks || !Files.isRegularFile(run.log)) return null
+    val source = run.projectDirectory.resolve(edit.replayPath).toRealPath()
+    var currentTask: String? = null
+    return Files.newBufferedReader(run.log).useLines { lines ->
+        lines.firstOrNull { line ->
+            if (line.startsWith("> Task ")) currentTask = line.removePrefix("> Task ").substringBefore(' ')
+            val reported = kotlinDiagnostic.matchEntire(line)?.groupValues?.get(1)
+            if (currentTask != task || reported == null) return@firstOrNull false
+            val path = runCatching {
+                if (reported.startsWith("file:")) Path.of(URI(reported)) else Path.of(reported)
+            }.getOrNull() ?: return@firstOrNull false
+            path.isAbsolute && runCatching { path.toRealPath() == source }.getOrDefault(false)
+        }
     }
 }
 

@@ -29,7 +29,7 @@ internal fun readAuthoredReplayEdit(catalog: Path, id: String, gradleRoot: Path)
         throw GradleException("Authored edit '$id' is outside the replay build: ${edit.path}")
     }
     return ReplayEdit(
-        root.relativize(source).joinToString("/"), edit.startOffset, edit.endOffset, edit.original, edit.replacement,
-        edit.id, edit.module, edit.declaration,
+        edit.path, edit.startOffset, edit.endOffset, edit.original, edit.replacement,
+        edit.id, edit.module, edit.declaration, replayPath = root.relativize(source).joinToString("/"),
     )
 }

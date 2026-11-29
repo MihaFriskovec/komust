@@ -43,6 +43,7 @@ internal fun MutationTestTask.runVerifiedCampaign() {
     if (verifiedReachSite.isPresent && authored.size != 1) {
         throw GradleException("--reach-site requires a scope containing exactly one authored edit.")
     }
+    var completeCampaign = true
     writeCampaignReport(report, tasks, findings, authored.isEmpty())
     for (site in authored) {
         val id = site.id
@@ -51,7 +52,7 @@ internal fun MutationTestTask.runVerifiedCampaign() {
         val runs = mutableListOf<ReplayRun>()
         var inputs: ReplayInputs? = null
         var stopped: Exception? = null
-        var route = qualifiedIrRoute(edit, Files.readString(root.resolve(edit.path)), kotlinVersion.get(),
+        var route = qualifiedIrRoute(edit, Files.readString(root.resolve(edit.replayPath)), kotlinVersion.get(),
             allowExperimentalElvis = site.operator == "elvis-default")
         val reuse = cache.takeIf { route.binding == null }
         var result = ReplayResult()
@@ -64,7 +65,7 @@ internal fun MutationTestTask.runVerifiedCampaign() {
             ).replay(edit, { inputs = it }, runs::add)
         } catch (failure: Exception) {
             stopped = failure
-            throw failure
+            if (failure !is ReplayTimeoutException) throw failure
         } finally {
             val interrupted = Thread.interrupted()
             try {
@@ -91,7 +92,8 @@ internal fun MutationTestTask.runVerifiedCampaign() {
                     put("provenance", evidence.getValue("provenance"))
                     put("evidence", replayPath)
                 })
-                writeCampaignReport(report, tasks, findings, stopped == null && findings.size == authored.size)
+                completeCampaign = completeCampaign && stopped == null && verdict.cutoff == null
+                writeCampaignReport(report, tasks, findings, completeCampaign && findings.size == authored.size)
                 logger.lifecycle("komust: ${edit.path} [${edit.startOffset}, ${edit.endOffset}) $backend ${verdict.status}: ${route.reason}")
             } finally {
                 if (!scratch.toFile().deleteRecursively()) logger.warn("komust: could not remove $scratch")

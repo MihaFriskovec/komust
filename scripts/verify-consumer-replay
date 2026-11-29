@@ -144,6 +144,22 @@ def verify_controls(project):
     print("wrong witness, invalid edit and red baseline controls passed", flush=True)
 
 
+def verify_finalizer_failure(project):
+    with (project / "app/build.gradle.kts").open("a") as build:
+        build.write("""
+val brokenReplayFinalizer by tasks.registering {
+    doLast { error("broken replay finalizer") }
+}
+tasks.named("test") { finalizedBy(brokenReplayFinalizer) }
+""")
+    code, report = replay(project, "survivor")
+    assert code != 0 and report["verdict"]["status"] == "BASELINE_FAILED", report
+    original = [run for run in report["runs"] if run["stage"] == "ORIGINAL"]
+    assert original and all(run["wrapperExitCode"] != 0 for run in original), report
+    assert any(run["complete"] and run["exitCode"] == 0 for run in original), report
+    assert "wrapper exit" in report["verdict"]["reason"], report
+
+
 def verify_cutoff(project):
     wrapper = project / "gradlew"
     wrapper.rename(project / "gradlew.delegate")
@@ -179,6 +195,7 @@ def main():
             if not selection:
                 checks.append(workers.submit(verify_controls, prepare(root / "controls")))
                 checks.append(workers.submit(verify_cutoff, prepare(root / "cutoff")))
+                checks.append(workers.submit(verify_finalizer_failure, prepare(root / "finalizer")))
             for check in checks:
                 check.result()
 
