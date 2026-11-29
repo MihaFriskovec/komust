@@ -52,7 +52,13 @@ class KomustPluginWiringTest {
         val declared = MutationTestTask::class.java.methods.mapNotNull { m ->
             m.getAnnotation(org.gradle.api.tasks.options.Option::class.java)?.option
         }.toSet()
-        assertEquals(setOf("all", "since", "files", "scope", "tests", "no-cache"), declared)
+        assertEquals(
+            setOf(
+                "all", "since", "files", "scope", "tests", "no-cache",
+                "verified", "reach-site", "prioritize-test", "test-timeout-seconds", "reuse-verified-verdict",
+            ),
+            declared,
+        )
     }
 
     @Test fun `getPluginArtifact and compilerPluginId point at the compiler plugin`() {

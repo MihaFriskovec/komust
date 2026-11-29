@@ -92,7 +92,8 @@ class AuthoredDiscoveryTest {
 
         val run = GradleRunner.create()
             .withProjectDir(dir)
-            .withArguments("mutationDiscover", "--scope", dir.resolve("scope.json").absolutePath, "--refresh-dependencies", "--offline")
+            .withArguments("mutationDiscover", "--scope", dir.resolve("scope.json").absolutePath, "--refresh-dependencies")
+            .forwardOutput()
             .build()
 
         val edits = AuthoredCatalog.read(dir.resolve("build/komust/authored-edits-main.json").toPath()).edits
