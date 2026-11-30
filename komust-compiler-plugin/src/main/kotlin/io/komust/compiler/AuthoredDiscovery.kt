@@ -36,7 +36,7 @@ internal class AuthoredDiscovery(
         }
         AuthoredCatalog.write(
             output,
-            KotlinIrCompat.discoverAuthoredEdits(moduleFragment, root, module, sourceSet, scope, operators),
+            KotlinIrCompat.discoverAuthoredEdits(moduleFragment, pluginContext.irBuiltIns, root, module, sourceSet, scope, operators),
         )
     }
 }

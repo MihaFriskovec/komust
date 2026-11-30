@@ -52,12 +52,22 @@ class AuthoredDiscoveryTest {
             writeText(
                 """
                 import io.komust.runtime.SuppressMutations
+                import kotlin.require as validate
                 // 😀
                 fun untouchedByTests(a: Int, b: Int) = a * b
                 @SuppressMutations fun suppressed(a: Int, b: Int) = a * b
                 // komust:ignore
                 fun commentSuppressed(a: Int, b: Int) = a * b
                 fun fallback(name: String?) = name ?: "anonymous"
+                fun assertions(ready: Boolean, enabled: Boolean, a: Int, b: Int) {
+                    validate(ready && enabled) { (a * b).toString() }
+                    kotlin.check(ready || enabled)
+                    kotlin.assert(ready && enabled)
+                    kotlin.error((a * b).toString())
+                }
+                fun notNull(first: Int?, a: Int, b: Int) = (first?.takeIf { a * b > 0 })!!
+                fun require(value: Boolean) = value
+                fun customRequire(ready: Boolean, enabled: Boolean) = require(ready && enabled)
 
                 data class Invoice(val paid: Boolean, val number: Int)
                 class Lookalike(val paid: Boolean) {
@@ -111,6 +121,8 @@ class AuthoredDiscoveryTest {
         assertEquals(setOf("a + b", "(a + b) + c"), twins.map { it.original }.toSet())
         assertTrue(edits.all { it.sourceSet == "main" && it.module == ":" })
         assertFalse(edits.any { it.declaration.contains("uppressed") || it.declaration == "fallback" })
+        assertFalse(edits.any { it.declaration in setOf("assertions", "notNull") }, edits.toString())
+        assertEquals("ready || enabled", edits.single { it.declaration == "customRequire" }.replacement)
         assertFalse(edits.any { it.path.endsWith("Excluded.kt") || it.path.endsWith("Generated.kt") })
         assertFalse(run.tasks.any { it.path == ":test" }, run.output)
     }

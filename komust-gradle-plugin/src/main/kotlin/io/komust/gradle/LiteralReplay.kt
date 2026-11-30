@@ -2,12 +2,15 @@ package io.komust.gradle
 
 import org.gradle.api.GradleException
 import org.w3c.dom.Element
+import java.io.IOException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption.COPY_ATTRIBUTES
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.HexFormat
@@ -74,7 +77,6 @@ internal data class ReplayTest(
 internal data class ReplayRun(
     val stage: ReplayStage,
     val taskPath: String,
-    val projectDirectory: Path,
     val exitCode: Int,
     val wrapperExitCode: Int,
     val tests: List<ReplayTest>,
@@ -83,7 +85,7 @@ internal data class ReplayRun(
     val observation: ReplayObservation,
     val rebuilds: List<ReplayRebuild>,
     val cutoff: String? = null,
-    val failedTasks: Set<String> = emptySet(),
+    val compilerDiagnostic: String? = null,
 ) {
     fun requireHealthyBaseline() {
         val reason = when {
@@ -143,8 +145,12 @@ internal class LiteralReplay(
     private val verdictReuse: ReplayVerdictReuse? = null,
     private val irBinding: IrReplayBinding? = null,
     private val projectProperties: Map<String, String> = emptyMap(),
+    private val systemProperties: Map<String, String> = emptyMap(),
     private val maxWorkers: Int? = null,
 ) {
+    // The capture scripts own this namespace.
+    private val consumerSystemProperties = systemProperties.filterKeys { !it.startsWith("komust.replay.") }
+
     fun replay(
         edit: ReplayEdit,
         reportInputs: (ReplayInputs) -> Unit = {},
@@ -193,32 +199,40 @@ internal class LiteralReplay(
             }
         }
         val snapshotKey = verdictInputs?.let {
-            // Files are copied with their attributes. A content-only proof could reuse a verdict
-            // after an executable input changes mode, without running the task that uses it.
             runCatching {
                 replaySha256(listOf(
                     fingerprint(snapshot, includePermissions = true), reachSite, offline, maxWorkers, testTasks, rebuildTasks,
                     fingerprint(initScript.parent, setOf(snapshot)),
-                    projectProperties.toSortedMap().entries.map { (key, value) -> "${key.length}:$key${value.length}:$value" },
+                    propertyFingerprint(projectProperties), propertyFingerprint(consumerSystemProperties),
                 ).joinToString("\u0000"))
             }.getOrNull()
         }
         val editKey = edit.witnessFingerprint()
-        fun prepareStage(stage: ReplayStage): Path {
+        val runs = mutableListOf<ReplayRun>()
+        fun runStage(stage: ReplayStage, focused: ReplayTestPriority? = null, inputProbe: Boolean = false) {
             val stageRoot = scratchRoot.resolve(stage.label)
             val project = stageRoot.resolve("project")
-            copyTree(snapshot, project)
-            if (stage == ReplayStage.LITERAL || stage == ReplayStage.CONFIRMATION || stage == ReplayStage.PRIORITY) {
-                Files.writeString(project.resolve(snapshot.relativize(source)), replacement)
+            // Logs and capture files live beside the project and remain available for the final report.
+            AutoCloseable { deleteReplayTree(project) }.use {
+                copyTree(snapshot, project)
+                if (stage == ReplayStage.LITERAL || stage == ReplayStage.CONFIRMATION || stage == ReplayStage.PRIORITY) {
+                    Files.writeString(project.resolve(snapshot.relativize(source)), replacement)
+                }
+                val irArguments = if (stage.ir) {
+                    checkNotNull(irBinding).commandArguments(checkNotNull(irScript), stageRoot, edit.module, stage.activeIr)
+                } else emptyList()
+                runTests(stage, stageRoot, project, initScript, rebuildScript, listener, edit, editKey,
+                    focused, verdictInputs.takeIf { snapshotKey != null }, inputProbe, irArguments) { run ->
+                    runs.add(run)
+                    observe(run)
+                }
             }
-            return project
         }
 
         if (verdictInputs != null && snapshotKey != null && cache.mayReuse(editKey, snapshotKey) == true) {
             val verified = runCatching {
                 for (stage in listOf(ReplayStage.ORIGINAL, ReplayStage.LITERAL)) {
-                    val project = prepareStage(stage)
-                    runTests(stage, project.parent, project, initScript, rebuildScript, listener, editKey, null, verdictInputs, true, emptyList()) {}
+                    runStage(stage, inputProbe = true)
                 }
                 cache.lookup(editKey, verdictInputProof(snapshotKey))
             }
@@ -226,28 +240,17 @@ internal class LiteralReplay(
                 verified.getOrThrow()
             }
             for (stage in listOf(ReplayStage.ORIGINAL, ReplayStage.LITERAL)) {
-                if (!scratchRoot.resolve(stage.label).toFile().deleteRecursively()) {
-                    throw GradleException("Could not clear the isolated verdict input probe.")
-                }
+                deleteReplayTree(scratchRoot.resolve(stage.label))
             }
             verified.getOrNull()?.let { return ReplayResult(reuse = it) }
         }
 
-        val runs = mutableListOf<ReplayRun>()
         for (stage in ReplayStage.entries) {
             val focused = priority.takeIf { stage == ReplayStage.PRIORITY }
             if (stage == ReplayStage.PRIORITY && focused == null) continue
             if (stage.ir && irScript == null) continue
             if (stage == ReplayStage.CONFIRMATION && irScript == null && !needsConfirmation(runs)) continue
-            val project = prepareStage(stage)
-            val irArguments = if (stage.ir) {
-                checkNotNull(irBinding).commandArguments(checkNotNull(irScript), project.parent, edit.module, stage.activeIr)
-            } else emptyList()
-            runTests(stage, project.parent, project, initScript, rebuildScript, listener, editKey,
-                focused, verdictInputs.takeIf { snapshotKey != null }, false, irArguments) { run ->
-                runs.add(run)
-                observe(run)
-            }
+            runStage(stage, focused)
             if (stage == ReplayStage.ORIGINAL || stage == ReplayStage.RESTORED) {
                 val baseline = runs.filter { it.stage == stage }
                 val failed = baseline.firstOrNull {
@@ -287,6 +290,7 @@ internal class LiteralReplay(
         initScript: Path,
         rebuildScript: Path?,
         listener: Path,
+        edit: ReplayEdit,
         witnessFingerprint: String,
         focused: ReplayTestPriority?,
         verdictInputs: Path?,
@@ -318,6 +322,7 @@ internal class LiteralReplay(
             }
             addAll(irArguments)
             projectProperties.forEach { (key, value) -> add("-P$key=$value") }
+            consumerSystemProperties.forEach { (key, value) -> add("-D$key=$value") }
             addAll(paths)
             if (focused != null) addAll(listOf("--tests", focused.pattern))
         }
@@ -350,6 +355,7 @@ internal class LiteralReplay(
         val rebuilds = readReplayRebuilds(stageRoot, rebuildTasks)
         val failureLog = stageRoot.resolve("failed-tasks")
         val failedTasks = if (Files.isRegularFile(failureLog)) Files.readAllLines(failureLog).toSet() else emptySet()
+        val diagnostic = if (stage == ReplayStage.LITERAL) compilerDiagnostic(project, output, failedTasks, edit) else null
         val observations = captures.map { readReplayObservation(it, reachSite, witnessFingerprint) }
         val testResults = captures.map { readReplayTests(it.resolve("junit-xml")) }
         val failedTestTasks = paths.indices.filter { index ->
@@ -375,9 +381,9 @@ internal class LiteralReplay(
                 else -> status
             }
             val cutoff = timeout?.takeIf { it.taskPath == taskPath }?.message ?: wrapperCutoff
-            observe(ReplayRun(stage, taskPath, project, taskExitCode, status, tests,
+            observe(ReplayRun(stage, taskPath, taskExitCode, status, tests,
                 if (Files.isRegularFile(metadata)) Files.readString(metadata) else "", output, observation, rebuilds,
-                cutoff, failedTasks))
+                cutoff, diagnostic))
         }
         if (stopped?.cause is InterruptedException) Thread.currentThread().interrupt()
         if (focused != null && timeout != null) return
@@ -453,20 +459,53 @@ private fun copyTree(
             Files.copy(file, destination.resolve(source.relativize(file)), COPY_ATTRIBUTES)
             return FileVisitResult.CONTINUE
         }
+
+        override fun postVisitDirectory(dir: Path, failure: IOException?): FileVisitResult {
+            if (failure != null) throw failure
+            val target = destination.resolve(source.relativize(dir))
+            Files.getFileAttributeView(target, PosixFileAttributeView::class.java)?.let { attributes ->
+                Files.getFileAttributeView(dir, PosixFileAttributeView::class.java)?.let { original ->
+                    attributes.setPermissions(original.readAttributes().permissions())
+                }
+            }
+            return FileVisitResult.CONTINUE
+        }
     })
 }
+
+private val ownerDirectoryAccess = PosixFilePermissions.fromString("rwx------")
+
+internal fun deleteReplayTree(path: Path) {
+    if (Files.isDirectory(path, NOFOLLOW_LINKS)) {
+        // Copied or generated directories can be read-only. Only relax modes during disposal.
+        Files.getFileAttributeView(path, PosixFileAttributeView::class.java, NOFOLLOW_LINKS)?.let { attributes ->
+            val permissions = attributes.readAttributes().permissions()
+            if (!permissions.containsAll(ownerDirectoryAccess)) {
+                attributes.setPermissions(permissions + ownerDirectoryAccess)
+            }
+        }
+        Files.newDirectoryStream(path).use { children -> children.forEach(::deleteReplayTree) }
+    }
+    Files.deleteIfExists(path)
+}
+
+private fun propertyFingerprint(properties: Map<String, String>): String =
+    properties.toSortedMap().entries.joinToString("") { (key, value) -> "${key.length}:$key${value.length}:$value" }
 
 private fun fingerprint(root: Path, excludes: Set<Path> = emptySet(), includePermissions: Boolean = false): String {
     val digest = MessageDigest.getInstance("SHA-256")
     val hashFile = MessageDigest.getInstance("SHA-256")
     Files.walk(root).use { paths ->
-        paths.filter { path -> Files.isRegularFile(path) && excludes.none { path.startsWith(it) } }
+        paths.filter { path -> excludes.none { path.startsWith(it) } }
             .sorted().forEach { path ->
+            val directory = Files.isDirectory(path)
+            digest.update(if (directory) 0 else 1)
             digest.update(root.relativize(path).toString().toByteArray())
             digest.update(0)
             if (includePermissions) {
                 digest.update(PosixFilePermissions.toString(Files.getPosixFilePermissions(path)).toByteArray())
             }
+            if (directory) return@forEach
             Files.newInputStream(path).use { stream ->
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 var count = stream.read(buffer)

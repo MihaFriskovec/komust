@@ -38,6 +38,7 @@ abstract class LiteralReplayTask : DefaultTask() {
     @get:Internal abstract val replayKotlinVersion: Property<String>
     @get:Internal abstract val replayMaxWorkers: Property<Int>
     @get:Internal abstract val replayProjectProperties: MapProperty<String, String>
+    @get:Internal abstract val replaySystemProperties: MapProperty<String, String>
     @get:Internal abstract val enabledOperators: SetProperty<String>
     @get:Internal abstract val disabledOperators: SetProperty<String>
     @get:Internal abstract val experimentalOperators: Property<Boolean>
@@ -155,6 +156,7 @@ abstract class LiteralReplayTask : DefaultTask() {
                 verdictReuse = reuse,
                 irBinding = initialRoute?.binding,
                 projectProperties = replayProjectProperties.get(),
+                systemProperties = replaySystemProperties.get(),
                 maxWorkers = replayMaxWorkers.orNull,
             )
             result = runner.replay(edit, { replayInputs ->
@@ -196,8 +198,8 @@ abstract class LiteralReplayTask : DefaultTask() {
                 logger.lifecycle("komust: ${verdict.status}: ${verdict.reason}")
                 logger.lifecycle("komust: replay report → $report")
             } finally {
-                if (!scratch.toFile().deleteRecursively()) {
-                    logger.warn("komust: could not remove isolated replay directory $scratch")
+                runCatching { deleteReplayTree(scratch) }.onFailure {
+                    logger.warn("komust: could not remove isolated replay directory $scratch", it)
                 }
                 if (interrupted) Thread.currentThread().interrupt()
             }

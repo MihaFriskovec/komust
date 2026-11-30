@@ -102,6 +102,7 @@ public abstract class MutationTestTask : DefaultTask() {
     @get:Internal internal abstract val verifiedOwner: Property<String>
     @get:Internal internal abstract val verifiedMaxWorkers: Property<Int>
     @get:Internal internal abstract val verifiedProjectProperties: MapProperty<String, String>
+    @get:Internal internal abstract val verifiedSystemProperties: MapProperty<String, String>
 
     // --- Wired by the plugin from the Gradle model ------------------------
 

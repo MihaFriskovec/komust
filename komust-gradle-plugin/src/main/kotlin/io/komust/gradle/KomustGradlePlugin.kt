@@ -166,6 +166,7 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 task.verifiedOffline.set(target.gradle.startParameter.isOffline)
                 task.verifiedMaxWorkers.set(target.gradle.startParameter.maxWorkerCount)
                 task.verifiedProjectProperties.set(target.gradle.startParameter.projectProperties)
+                task.verifiedSystemProperties.set(target.gradle.startParameter.systemPropertiesArgs)
             }
             target.tasks.register("mutationReplay", LiteralReplayTask::class.java) { task ->
                 task.group = GROUP
@@ -174,6 +175,7 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 task.replayKotlinVersion.set(runCatching { target.getKotlinPluginVersion() }.getOrDefault("unknown"))
                 task.replayMaxWorkers.set(target.gradle.startParameter.maxWorkerCount)
                 task.replayProjectProperties.set(target.gradle.startParameter.projectProperties)
+                task.replaySystemProperties.set(target.gradle.startParameter.systemPropertiesArgs)
                 task.enabledOperators.set(extension.operators.enabled)
                 task.disabledOperators.set(extension.operators.disabled)
                 task.experimentalOperators.set(extension.operators.experimental)

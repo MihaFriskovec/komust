@@ -10,6 +10,7 @@ import io.komust.scope.ProductionKotlinFilter
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.backend.common.IrElementTransformerVoidWithContext
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
@@ -184,6 +185,7 @@ internal object KotlinIrCompat {
     @OptIn(org.jetbrains.kotlin.K1Deprecation::class, CompilerConfiguration.Internals::class)
     fun discoverAuthoredEdits(
         module: IrModuleFragment,
+        irBuiltIns: IrBuiltIns,
         root: Path,
         modulePath: String,
         sourceSet: String,
@@ -213,7 +215,7 @@ internal object KotlinIrCompat {
                 val text = Files.readString(source)
                 val normalized = AuthoredSource(text)
                 val psi = factory.createFile(source.fileName.toString(), normalized.text)
-                AuthoredFile(file, psi, normalized, operators).discover().mapNotNull { (site, operator, replacement) ->
+                AuthoredFile(file, irBuiltIns, psi, normalized, operators).discover().mapNotNull { (site, operator, replacement) ->
                     val declaration = enclosingAuthoredDeclaration(site) ?: return@mapNotNull null
                     val range = declaration.textRange
                     if (!scope.enclosesAuthoredChange(path, normalized.line(range.startOffset), normalized.line(range.endOffset - 1))) {
@@ -241,6 +243,7 @@ internal object KotlinIrCompat {
 
     private class AuthoredFile(
         private val file: IrFile,
+        private val irBuiltIns: IrBuiltIns,
         private val psi: KtFile,
         private val source: AuthoredSource,
         private val operators: Set<AuthoredOperator>,
@@ -257,7 +260,13 @@ internal object KotlinIrCompat {
                     if (element is IrDeclaration && element.hasAuthoredSuppression()) {
                         element.authoredRange()?.let(suppressed::add)
                     }
-                    if (element is IrCall) calls.getOrPut(element.endOffset, ::mutableListOf).add(element)
+                    if (element is IrCall) {
+                        if (isProtectedCall(element, irBuiltIns)) {
+                            element.authoredRange()?.let(suppressed::add)
+                            return
+                        }
+                        calls.getOrPut(element.endOffset, ::mutableListOf).add(element)
+                    }
                     if (element is IrWhen && element.isAuthoredExhaustiveWhen()) {
                         element.authoredRange()?.let(exhaustive::add)
                     }
@@ -564,6 +573,16 @@ internal object KotlinIrCompat {
     private val SKIPPED_CALL_NAMES = setOf("TODO", "require", "check", "error", "assert")
 
     /**
+     * ADR-0001 protects the whole call and its arguments, including the compiler builtin for `!!`.
+     */
+    private fun isProtectedCall(call: IrCall, irBuiltIns: IrBuiltIns): Boolean {
+        if (call.symbol == irBuiltIns.checkNotNullSymbol) return true
+        val callee = call.symbol.owner
+        return callee.name.asString() in SKIPPED_CALL_NAMES && callee.parentClassOrNull == null &&
+            callee.fqNameWhenAvailable?.asString()?.startsWith("kotlin.") == true
+    }
+
+    /**
      * A single mutant the weaver could inject at the site under the cursor:
      * [operator] and its stable [token] / human [description], plus a [build]
      * that produces the mutant expression fresh (no IR node is shared with the
@@ -649,7 +668,7 @@ internal object KotlinIrCompat {
         override fun visitCall(expression: IrCall): IrExpression {
             // Skip-list: `!!`, `require`/`check`/`error`/`TODO()`/`assert` — leave
             // the call *and everything inside its arguments* untouched (ADR-0001).
-            if (isProtectedCall(expression)) return expression
+            if (isProtectedCall(expression, irBuiltIns)) return expression
 
             val savedRawArgs = rawArgs
             rawArgs = if (looksLikeBinaryOperator(expression)) {
@@ -1275,19 +1294,6 @@ internal object KotlinIrCompat {
                 }
             }
             return false
-        }
-
-        /**
-         * `!!` and the stdlib assertions `require` / `check` / `error` / `TODO()`
-         * / `assert` — ADR-0001 protects the whole call and everything inside its
-         * arguments, so the weaver does not recurse into a match.
-         */
-        private fun isProtectedCall(call: IrCall): Boolean {
-            if (call.symbol == irBuiltIns.checkNotNullSymbol) return true
-            val callee = call.symbol.owner
-            if (callee.name.asString() !in SKIPPED_CALL_NAMES) return false
-            return callee.parentClassOrNull == null &&
-                callee.fqNameWhenAvailable?.asString()?.startsWith("kotlin.") == true
         }
 
         /**

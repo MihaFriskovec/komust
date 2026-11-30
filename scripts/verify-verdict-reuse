@@ -38,6 +38,20 @@ public class AddedTest {
     }
 }
 """
+INTEGRATION = """package suite;
+
+import fixture.CacheSiteKt;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@Tag("integration")
+public class IntegrationTest {
+    @Test public void integrationBoundary() {
+        assertTrue(CacheSiteKt.cacheSite(5), "integration boundary");
+    }
+}
+"""
 
 
 def gradle(project, *arguments):
@@ -81,10 +95,11 @@ def set_helper(project, value):
     )
 
 
-def invoke(project, *, cache):
+def invoke(project, *, cache, flags=()):
     log = gradle(
         project, ":app:mutationTest", "--verified", "--files", str(SITE), "--reach-site", "cacheSite",
         "--reuse-verified-verdict" if cache else "--no-cache",
+        *flags,
     )
     # A verdict hit still executes the public task. Gradle task-level reuse is
     # reported independently and cannot stand in for this check.
@@ -116,7 +131,7 @@ def assert_fresh(report, cache_state, leaves=None):
         assert sum(e["kind"] == "TEST" and e["outcome"] == "PASSED" for e in baseline["events"]) == leaves, baseline
 
 
-def assert_hit(file, report, cold):
+def assert_hit(file, report, cold, leaves=9):
     provenance = report["provenance"]
     assert provenance["verdict"] == "REUSED" and provenance["verdictCache"] == "HIT", provenance
     assert provenance["freshTestTaskExecutions"] == 0 and not report["runs"], report
@@ -125,12 +140,12 @@ def assert_hit(file, report, cold):
     assert hashlib.sha256(content).hexdigest() == provenance["evidenceId"], provenance
     original = json.loads(content)["evidence"]
     assert original == cold, original
-    assert_fresh(original, "MISS", leaves=9)
+    assert_fresh(original, "MISS", leaves=leaves)
 
 
-def pair(workers, warm, control, expected, *, hit_origin=None, leaves=9):
-    cached = workers.submit(invoke, warm, cache=True)
-    fresh = workers.submit(invoke, control, cache=False)
+def pair(workers, warm, control, expected, *, hit_origin=None, leaves=9, flags=()):
+    cached = workers.submit(invoke, warm, cache=True, flags=flags)
+    fresh = workers.submit(invoke, control, cache=False, flags=flags)
     file, observed = cached.result()
     _, reference = fresh.result()
     for report in (observed, reference):
@@ -140,8 +155,73 @@ def pair(workers, warm, control, expected, *, hit_origin=None, leaves=9):
     if hit_origin is None:
         assert_fresh(observed, "MISS", leaves)
     else:
-        assert_hit(file, observed, hit_origin)
+        assert_hit(file, observed, hit_origin, leaves)
     return observed
+
+
+def verify_stage_inputs(workers, warm, control, default):
+    flags = ("-Dsuite=integration",)
+    expected = ("KILLED", "integrationBoundary()", "integration boundary")
+    cold = pair(workers, warm, control, expected, leaves=1, flags=flags)
+    pair(workers, warm, control, expected, hit_origin=cold, leaves=1, flags=flags)
+    print("System property selected the integration leaf in fresh replay and cache verification", flush=True)
+
+    for project in warm, control:
+        (project / "empty-fixture").mkdir()
+    changed = pair(workers, warm, control, ("KILLED", "usesInputs()", "empty directory boundary"))
+    assert changed["inputsSha256"] != default["inputsSha256"], changed
+    for project in warm, control:
+        (project / "empty-fixture").rmdir()
+    print("Adding an empty directory changed the verdict and forced fresh tests", flush=True)
+
+
+def verify_explicit_replay(project):
+    offset = (project / SITE).read_text().index(ORIGINAL)
+    for replacement, status in ((REPLACEMENT, "KILLED"), (">>>", "INVALID")):
+        gradle(
+            project, ":app:mutationReplay", "--test-task", ":app:test", "--source", str(SITE),
+            "--start-offset", str(offset), "--end-offset", str(offset + len(ORIGINAL)),
+            "--original", ORIGINAL, "--replacement", replacement, "-Dsuite=integration",
+        )
+        report = json.loads((project / "build/komust/replay.json").read_text())
+        assert_verdict(report, status, "integrationBoundary()" if status == "KILLED" else None, "integration boundary")
+        if status == "INVALID":
+            assert f"The Kotlin compiler rejected the literal edit at {SITE}" in report["verdict"]["reason"], report
+    print("Explicit replay forwarded -D and retained the compiler diagnostic across stage cleanup", flush=True)
+
+
+def add_stage_input_fixtures(project):
+    (project / TESTS / "IntegrationTest.java").write_text(INTEGRATION)
+    cache_test = project / TESTS / "CacheTest.java"
+    cache_test.write_text(cache_test.read_text().replace(
+        '        assertTrue(CacheSiteKt.cacheSite(Helper.input()), "helper boundary");',
+        '        if (java.nio.file.Files.isDirectory(java.nio.file.Path.of("../empty-fixture"))) {\n'
+        '            assertTrue(CacheSiteKt.cacheSite(5), "empty directory boundary");\n'
+        '        }\n'
+        '        assertTrue(CacheSiteKt.cacheSite(Helper.input()), "helper boundary");',
+    ))
+    fixture = project / "readonly-fixture"
+    fixture.mkdir()
+    (fixture / "input.txt").write_text("fixture\n")
+    fixture.chmod(0o555)
+    build = project / "build.gradle"
+    text = build.read_text().replace(
+        "useJUnitPlatform { excludeTags 'manual' }",
+        """useJUnitPlatform {
+            if (System.getProperty('suite') == 'integration') includeTags 'integration'
+            else excludeTags 'manual', 'integration'
+        }""",
+    )
+    build.write_text(text + """
+if (System.getProperty('komust.replay.capture') != null) {
+    def stage = rootDir.parentFile
+    assert stage.parentFile.listFiles().findAll { it != stage }.every { !new File(it, 'project').exists() }
+    def fixture = file('readonly-fixture')
+    assert java.nio.file.Files.getPosixFilePermissions(fixture.toPath()) ==
+        java.nio.file.attribute.PosixFilePermissions.fromString('r-xr-xr-x')
+    assert new File(fixture, 'input.txt').text.trim() == 'fixture'
+}
+""")
 
 
 def verify(warm, control):
@@ -149,11 +229,13 @@ def verify(warm, control):
     # helper identical across the last helper change. The dependency is two hops away.
     for project in warm, control:
         prepare(project)
+        add_stage_input_fixtures(project)
     projects = (warm, control)
     with ThreadPoolExecutor(max_workers=2) as workers:
         cold = pair(workers, warm, control, ("SURVIVED",))
         pair(workers, warm, control, ("SURVIVED",), hit_origin=cold)
         print("Unchanged weak suite: survived, verified cache hit, zero fresh test tasks", flush=True)
+        verify_stage_inputs(workers, warm, control, cold)
 
         for project in projects:
             (project / "fixture-input.sh").chmod(0o755)
@@ -181,6 +263,7 @@ def verify(warm, control):
             (project / RESOURCE).write_text("6\n")
         pair(workers, warm, control, ("SURVIVED",))
         print("Resource restored to 6: survived after fresh execution", flush=True)
+    verify_explicit_replay(warm)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ internal fun MutationTestTask.runVerifiedCampaign() {
                 reachSite = verifiedReachSite.orNull ?: qualifiedComparatorReachSite(edit, source), rebuildTasks = verifiedRebuildTasks.get(),
                 testTimeoutSeconds = timeout, priority = priority, verdictReuse = reuse,
                 irBinding = route.binding, projectProperties = verifiedProjectProperties.get(),
+                systemProperties = verifiedSystemProperties.get(),
                 maxWorkers = verifiedMaxWorkers.orNull,
             ).replay(edit, { inputs = it }, runs::add)
         } catch (failure: Exception) {
@@ -100,7 +101,9 @@ internal fun MutationTestTask.runVerifiedCampaign() {
                 writeCampaignReport(report, tasks, findings, completeCampaign && findings.size == authored.size)
                 logger.lifecycle("komust: ${edit.path} [${edit.startOffset}, ${edit.endOffset}) $backend ${verdict.status}: ${route.reason}")
             } finally {
-                if (!scratch.toFile().deleteRecursively()) logger.warn("komust: could not remove $scratch")
+                runCatching { deleteReplayTree(scratch) }.onFailure {
+                    logger.warn("komust: could not remove $scratch", it)
+                }
                 if (interrupted) Thread.currentThread().interrupt()
             }
         }

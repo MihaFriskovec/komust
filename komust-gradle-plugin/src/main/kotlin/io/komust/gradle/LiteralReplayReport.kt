@@ -48,7 +48,7 @@ internal fun replayVerdict(edit: ReplayEdit, runs: List<ReplayRun>, stopped: Exc
             }
             ?.let { run to it }
     }
-    val diagnostic = runs.filter { it.stage == ReplayStage.LITERAL }.firstNotNullOfOrNull { compilerDiagnostic(it, edit) }
+    val diagnostic = runs.firstNotNullOfOrNull(ReplayRun::compilerDiagnostic)
     if (diagnostic != null) {
         return ReplayVerdict(ReplayStatus.INVALID, "The Kotlin compiler rejected the literal edit at ${edit.path}: $diagnostic")
     }
@@ -145,12 +145,12 @@ private fun List<ReplayRun>.provesReach(): Boolean =
 
 private val kotlinDiagnostic = Regex("^e: (.+?\\.kt):[0-9]+(?::[0-9]+)?(?:\\s|$).*")
 
-private fun compilerDiagnostic(run: ReplayRun, edit: ReplayEdit): String? {
+internal fun compilerDiagnostic(projectDirectory: Path, log: Path, failedTasks: Set<String>, edit: ReplayEdit): String? {
     val task = edit.module.trimEnd(':') + ":compileKotlin"
-    if (task !in run.failedTasks || !Files.isRegularFile(run.log)) return null
-    val source = run.projectDirectory.resolve(edit.replayPath).toRealPath()
+    if (task !in failedTasks || !Files.isRegularFile(log)) return null
+    val source = projectDirectory.resolve(edit.replayPath).toRealPath()
     var currentTask: String? = null
-    return Files.newBufferedReader(run.log).useLines { lines ->
+    return Files.newBufferedReader(log).useLines { lines ->
         lines.firstOrNull { line ->
             if (line.startsWith("> Task ")) currentTask = line.removePrefix("> Task ").substringBefore(' ')
             val reported = kotlinDiagnostic.matchEntire(line)?.groupValues?.get(1)
