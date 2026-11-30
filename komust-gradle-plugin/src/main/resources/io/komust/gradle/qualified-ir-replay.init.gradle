@@ -1,0 +1,118 @@
+import groovy.json.JsonSlurper
+import org.gradle.api.tasks.testing.Test
+import java.nio.charset.StandardCharsets
+import java.util.zip.ZipFile
+
+def output = new File(System.getProperty('komust.replay.capture'))
+def manifest = new File(System.getProperty('komust.replay.irManifest'))
+def binding = System.getProperty('komust.replay.irBinding').split('\n', -1)
+def expectedPath = binding[0]
+def expectedStart = binding[1].toInteger()
+def expectedEnd = binding[2].toInteger()
+def expectedToken = binding[3]
+def expectedClass = binding[4]
+def active = System.getProperty('komust.replay.irActive')
+def ownerPath = System.getProperty('komust.replay.irOwner')
+
+def containsGuard = { byte[] bytes, String id ->
+    def text = new String(bytes, StandardCharsets.ISO_8859_1)
+    text.contains(id) && text.contains('mutantActive')
+}
+
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    def owner = root.findProject(ownerPath)
+    def ordinaryCompilation = owner?.tasks?.findByName('compileKotlin')
+    def compilation = owner?.tasks?.findByName('compileKomustKotlin')
+    if (ordinaryCompilation == null || compilation == null) {
+        throw new GradleException("No dedicated IR and ordinary Kotlin/JVM compilation pair found for ${ownerPath}.")
+    }
+    def rawGuard = owner.configurations.getByName('komustRuntimeGuardClasspath')
+    System.getProperty('komust.replay.testTasks').split(',').eachWithIndex { path, index ->
+        def test = root.tasks.findByPath(path)
+        if (!(test instanceof Test)) return
+        def ordinaryClasspath = test.classpath
+        test.dependsOn(compilation, ordinaryClasspath)
+        test.classpath = test.project.files(owner.provider {
+            def ordinaryClasses = ordinaryCompilation.destinationDirectory.get().asFile.canonicalFile
+            def instrumentedClasses = compilation.destinationDirectory.get().asFile.canonicalFile
+            def entries = ordinaryClasspath.files
+            if (!entries.any { it.canonicalFile == ordinaryClasses }) {
+                throw new GradleException("Unverified JVM binding: ${path} does not use the ordinary Kotlin classes directory.")
+            }
+            entries.collect { it.canonicalFile == ordinaryClasses ? instrumentedClasses : it }
+        }, owner.provider {
+            rawGuard.files.findAll { it.name.startsWith('komust-compiler-plugin-') && it.name.endsWith('.jar') }
+        })
+        test.doFirst {
+            if (!manifest.file) {
+                throw new GradleException('The dedicated Kotlin compilation did not produce an IR manifest.')
+            }
+            def inventory = new JsonSlurper().parse(manifest)
+            def version = System.getProperty('komust.replay.irKotlinVersion')
+            if (inventory.kotlinCompilerVersion != version) {
+                throw new GradleException("Unqualified Kotlin compiler ${inventory.kotlinCompilerVersion}; expected ${version}.")
+            }
+            def mutants = inventory.mutants
+            def matches = mutants.findAll {
+                it.path == expectedPath && it.startOffset == expectedStart && it.endOffset == expectedEnd &&
+                    it.token == expectedToken
+            }
+            if (matches.size() != 1) {
+                throw new GradleException("Expected exactly one IR guard at the authored span ${expectedPath} [${expectedStart}, ${expectedEnd}); found ${matches.size()}.")
+            }
+            def mutant = matches[0]
+            if (mutants.count { it.id == mutant.id } != 1) {
+                throw new GradleException("Duplicate IR activation ID: ${mutant.id}.")
+            }
+            if (mutant.binaryClassName != expectedClass) {
+                throw new GradleException("Unverified file facade or multifile part ${mutant.binaryClassName}; expected ${expectedClass}.")
+            }
+            def classes = compilation.destinationDirectory.get().asFile.canonicalFile
+            def resource = expectedClass.replace('.', '/') + '.class'
+            def classFile = new File(classes, resource).canonicalFile
+            if (!classFile.file || !containsGuard(classFile.bytes, mutant.id)) {
+                throw new GradleException("IR JVM class ${expectedClass} is missing from the dedicated IR compilation.")
+            }
+            def shadows = test.classpath.files.any { candidate ->
+                def entry = candidate.canonicalFile
+                if (entry == classes) return false
+                if (entry.directory) return new File(entry, resource).isFile()
+                if (!entry.file || !entry.name.endsWith('.jar')) return false
+                new ZipFile(entry).withCloseable { zip -> zip.getEntry(resource) != null }
+            }
+            if (shadows) {
+                throw new GradleException("Unverified JVM binding: more than one participating artifact provides ${expectedClass}.")
+            }
+            def projectRoot = root.rootDir.canonicalFile.toPath()
+            def duplicate = test.classpath.files.find { candidate ->
+                def entry = candidate.canonicalFile
+                if (!entry.toPath().startsWith(projectRoot)) return false
+                if (entry.directory) {
+                    return owner.fileTree(entry).matching { include '**/*.class' }.files.any { file ->
+                        file.canonicalFile != classFile.canonicalFile && containsGuard(file.bytes, mutant.id)
+                    }
+                }
+                if (entry.file && entry.name.endsWith('.jar')) {
+                    return new ZipFile(entry).withCloseable { zip ->
+                        zip.entries().find { member ->
+                            member.name.endsWith('.class') && zip.getInputStream(member).withCloseable {
+                                containsGuard(it.bytes, mutant.id)
+                            }
+                        } != null
+                    }
+                }
+                false
+            }
+            if (duplicate != null) {
+                throw new GradleException("Duplicate IR activation ID ${mutant.id} in participating output ${duplicate.name}.")
+            }
+            new File(output, "ir-binding-${index}.txt").text =
+                [mutant.id, expectedClass, classes.path].join('\n')
+            test.systemProperty 'komust.replay.irId', mutant.id
+            test.systemProperty 'komust.replay.irClass', expectedClass
+            test.systemProperty 'komust.replay.irActive', active
+            test.systemProperty 'komust.replay.irTrace', new File(output, "task-${index}").absolutePath
+        }
+    }
+}

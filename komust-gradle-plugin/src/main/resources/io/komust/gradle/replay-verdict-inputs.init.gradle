@@ -1,0 +1,156 @@
+import groovy.json.JsonOutput
+import org.gradle.api.file.FileCollection
+import org.gradle.api.provider.Provider
+import org.gradle.jvm.toolchain.JavaLanguageVersion
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
+
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
+
+// Retain only hashes. In particular, environment variables and system properties can contain secrets.
+def sha = { byte[] bytes -> MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() }
+def fileContent = { File file ->
+    def digest = MessageDigest.getInstance('SHA-256')
+    file.withInputStream { stream ->
+        byte[] buffer = new byte[65536]
+        int count
+        while ((count = stream.read(buffer)) != -1) digest.update(buffer, 0, count)
+    }
+    digest.digest().encodeHex().toString()
+}
+def permissions = { File file -> PosixFilePermissions.toString(Files.getPosixFilePermissions(file.toPath())) }
+
+gradle.projectsEvaluated {
+    def paths = System.getProperty('komust.replay.testTasks').split(',') as List
+    def rawCapture = new File(System.getProperty('komust.replay.capture'))
+    def capture = rawCapture.canonicalFile
+    def root = gradle.rootProject.projectDir.canonicalFile
+    def shared = capture.parentFile
+    def beforeTestOnly = Boolean.getBoolean('komust.replay.inputProbe')
+    def normalize = { String value ->
+        value.replace(root.path, '<consumer>').replace(rawCapture.path + '/project', '<consumer>')
+            .replace(capture.path, '<capture>').replace(rawCapture.path, '<capture>')
+            .replace(shared.path, '<replay>').replace(rawCapture.parent, '<replay>')
+    }
+    def files = [:]
+    def fileKey = { File file ->
+        def canonical = file.canonicalFile
+        def key = normalize(canonical.path)
+        if (!files.containsKey(canonical)) {
+            if (Files.isSymbolicLink(file.toPath())) {
+                throw new IllegalArgumentException("Unresolved file input")
+            }
+            files[canonical] = [
+                key,
+                !canonical.exists() ? 'missing' : permissions(canonical),
+                !canonical.exists() ? null : canonical.isFile() ? fileContent(canonical) : Files.walk(canonical.toPath()).withCloseable { tree ->
+                    tree.sorted().map { path ->
+                        if (Files.isSymbolicLink(path)) throw new IllegalArgumentException("Symbolic link in declared file input")
+                        if (Files.isDirectory(path)) return [canonical.toPath().relativize(path).toString(), permissions(path.toFile()), 'directory']
+                        if (!Files.isRegularFile(path)) throw new IllegalArgumentException("Special file in declared input")
+                        [canonical.toPath().relativize(path).toString(), permissions(path.toFile()), fileContent(path.toFile())]
+                    }.toList().with { sha(JsonOutput.toJson(it).getBytes('UTF-8')) }
+                }
+            ]
+        }
+        files[canonical]
+    }
+    def inputValue
+    inputValue = { value ->
+        if (value == null || value instanceof Number || value instanceof Boolean) return value
+        if (value instanceof CharSequence || value instanceof Enum) return normalize(value.toString())
+        if (value instanceof File) return fileKey(value)
+        if (value instanceof FileCollection) return value.files.collect(fileKey)
+        if (value instanceof Provider) return inputValue(value.orNull)
+        if (value instanceof Set) return value.collect(inputValue).sort { JsonOutput.toJson(it) }
+        if (value instanceof Map) return value.collectEntries { key, item ->
+            [(normalize(key.toString())): inputValue(item)]
+        }.sort()
+        if (value instanceof Iterable || value.class.array) return value.collect(inputValue)
+        if (value instanceof JavaLanguageVersion) return value.asInt()
+        // Gradle exposes nested Test beans as implementation markers alongside their flattened inputs.
+        // Only built-in implementations are covered by the hashed Gradle distribution.
+        if (value.class.name == 'org.gradle.internal.snapshot.impl.ImplementationValue' &&
+            value.implementationClassIdentifier.startsWith('org.gradle.')) return value.implementationClassIdentifier
+        throw new IllegalArgumentException("Unresolved property input of type " + value.class.name)
+    }
+    def inputsFor = { Test test ->
+        files.clear()
+        if (gradle.gradleHomeDir == null) throw new IllegalArgumentException("Unresolved Gradle installation")
+        def jdk = test.javaLauncher.get().metadata.installationPath.asFile.canonicalFile
+        def daemonJdk = new File(System.getProperty('java.home')).canonicalFile
+        def options = test.options
+        if (!(options instanceof JUnitPlatformOptions)) throw new IllegalArgumentException("Non-platform test task")
+        def buildClasspath = gradle.rootProject.allprojects.sort { it.path }.collect { project ->
+            // Script configuration and task action bytecode can come from plugins rather than source.
+            def artifacts = project.buildscript.configurations.findByName('classpath')?.files?.collect(fileKey) ?: []
+            def pluginArtifacts = project.plugins.collect { plugin ->
+                def origin = plugin.class.protectionDomain.codeSource?.location
+                if (origin == null || origin.protocol != 'file') throw new IllegalArgumentException("Unresolved plugin input")
+                [plugin.class.name, fileKey(new File(origin.toURI()))]
+            }
+            [project.path, artifacts, pluginArtifacts]
+        }
+        [
+            test.path,
+            test.classpath.files.collect(fileKey),
+            test.testClassesDirs.files.collect(fileKey),
+            test.inputs.files.files.collect(fileKey),
+            inputValue(test.inputs.properties.findAll { key, value ->
+                // These values bind the observer to this invocation's isolated capture directory.
+                !key.toString().contains('komust.replay.')
+            }),
+            inputValue([
+                test.enabled, test.includes, test.excludes, test.filter.includePatterns, test.filter.excludePatterns,
+                options.includeTags, options.excludeTags, options.includeEngines, options.excludeEngines,
+                test.systemProperties.findAll { key, value -> !key.startsWith('komust.replay.') },
+                test.environment, test.allJvmArgs.findAll { !it.startsWith('-Dkomust.replay.') },
+                test.jvmArgumentProviders.collectMany { it.asArguments().toList() },
+                test.workingDir.path, test.maxParallelForks, test.forkEvery, test.failFast, test.ignoreFailures,
+                test.scanForTestClasses, test.enableAssertions,
+            ]),
+            [jdk, daemonJdk].collect { installation ->
+                ['release', 'bin', 'lib', 'conf'].collect { fileKey(new File(installation, it)) }
+            },
+            gradle.gradleVersion,
+            ['lib', 'bin', 'init.d'].collect { fileKey(new File(gradle.gradleHomeDir, it)) },
+            [new File(gradle.gradleUserHomeDir, 'gradle.properties'), new File(gradle.gradleUserHomeDir, 'init.gradle'),
+             new File(gradle.gradleUserHomeDir, 'init.gradle.kts'), new File(gradle.gradleUserHomeDir, 'init.d')].collect(fileKey),
+            gradle.taskGraph.allTasks.collect { [it.path, it.class.name, it.enabled] },
+            inputValue(System.getenv()),
+            inputValue(gradle.startParameter.projectProperties),
+            buildClasspath,
+        ]
+    }
+    def writeFingerprint = { Test test, int index ->
+        def result = new File(capture, "task-${index}/verdict-inputs")
+        try {
+            if (gradle.taskGraph.allTasks.findAll { it instanceof Test }*.path.toSet() != paths.toSet()) return
+            result.text = sha(JsonOutput.toJson(inputsFor(test)).getBytes('UTF-8'))
+        } catch (Exception unknown) {
+            test.logger.info("komust: could not verify inputs for ${test.path}: ${unknown.class.simpleName}")
+        }
+    }
+    paths.eachWithIndex { path, index ->
+        def test = gradle.rootProject.tasks.findByPath(path)
+        if (test instanceof Test) {
+            if (beforeTestOnly) {
+                test.onlyIf('Komust is verifying task inputs without executing tests') {
+                    writeFingerprint(test, index)
+                    false
+                }
+            } else {
+                test.doFirst { writeFingerprint(test, index) }
+            }
+        }
+    }
+    if (beforeTestOnly) {
+        gradle.rootProject.allprojects.each { project ->
+            project.tasks.withType(Test).configureEach { test ->
+                if (!paths.contains(test.path)) test.onlyIf('Komust is verifying task inputs without executing tests') { false }
+            }
+        }
+    }
+}

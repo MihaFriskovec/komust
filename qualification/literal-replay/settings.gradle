@@ -1,0 +1,16 @@
+pluginManagement {
+    repositories {
+        maven { url = uri(System.getenv('KOMUST_REPLAY_TEST_MAVEN')) }
+        gradlePluginPortal()
+        mavenCentral()
+    }
+}
+
+dependencyResolutionManagement {
+    repositories {
+        maven { url = uri(System.getenv('KOMUST_REPLAY_TEST_MAVEN')) }
+        mavenCentral()
+    }
+}
+
+rootProject.name = 'arithmetic-replay'

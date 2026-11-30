@@ -1,0 +1,17 @@
+pluginManagement {
+    repositories {
+        def replayRepo = System.getenv('KOMUST_INLINE_TEST_MAVEN')
+        if (replayRepo != null) maven { url = uri(replayRepo) }
+        gradlePluginPortal()
+        mavenCentral()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        def replayRepo = System.getenv('KOMUST_INLINE_TEST_MAVEN')
+        if (replayRepo != null) maven { url = uri(replayRepo) }
+        mavenCentral()
+    }
+}
+rootProject.name = 'authored-inline-qualification'
+include 'lib', 'left', 'right'

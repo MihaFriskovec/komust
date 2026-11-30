@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Exercise the public Gradle replay task on the arithmetic qualification fixture."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "qualification/literal-replay"
+SOURCE = Path("src/main/kotlin/example/Math.kt")
+PUBLISH = [
+    f":{module}:publishAllPublicationsToTestMavenRepository"
+    for module in ("komust-compiler-plugin", "komust-scope", "komust-engine", "komust-gradle-plugin")
+]
+GRADLE_FLAGS = ["--no-daemon", "--console=plain", *sys.argv[1:]]
+
+
+def gradle(project, args, *, ir="ordinary"):
+    command = ["./gradlew", *args, *GRADLE_FLAGS]
+    environment = {
+        **os.environ,
+        "KOMUST_REPLAY_TEST_MAVEN": str(ROOT / "build/test-maven"),
+        "KOMUST_ARITHMETIC_IR": ir,
+    }
+    with subprocess.Popen(
+        command, cwd=project, env=environment, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True,
+    ) as process:
+        output = []
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            output.append(line)
+        return subprocess.CompletedProcess(command, process.wait(), "".join(output))
+
+
+def replay(project, task=":test"):
+    source = (project / SOURCE).read_text()
+    start = source.index("a * b")
+    return gradle(project, [
+        "mutationReplay", "--test-task", task, "--source", str(SOURCE),
+        "--start-offset", str(start), "--end-offset", str(start + len("a * b")),
+        "--original", "a * b", "--replacement", "a / b",
+    ])
+
+
+def stages(output, task):
+    return [
+        line for line in output.splitlines()
+        if any(line.startswith(f"komust: {stage} {task} exit=")
+               for stage in ("original", "literal", "restored"))
+    ]
+
+
+def verify_weak(project):
+    result = replay(project)
+    result.check_returncode()
+    assert stages(result.stdout, ":test") == [
+        f"komust: {stage} :test exit=0 tests=1"
+        for stage in ("original", "literal", "restored")
+    ]
+    assert result.stdout.count("example.MathTest#positiveProduct() PASSED") == 3
+    assert result.stdout.count("positiveProduct mul(7,2)=14") == 2
+    assert result.stdout.count("positiveProduct mul(7,2)=3") == 1
+    assert "komust: -a * b" in result.stdout and "komust: +a / b" in result.stdout
+
+
+def verify_strong(project):
+    result = replay(project)
+    result.check_returncode()
+    assert stages(result.stdout, ":test") == [
+        "komust: original :test exit=0 tests=2",
+        "komust: literal :test exit=1 tests=2",
+        "komust: restored :test exit=0 tests=2",
+    ]
+    assert result.stdout.count("example.MathTest#exactProduct() PASSED") == 2
+    assert result.stdout.count("example.MathTest#exactProduct() FAILED") == 1
+    assert "expected: <14> but was: <3>" in result.stdout
+    assert result.stdout.count("exactProduct mul(7,2)=14") == 2
+    assert result.stdout.count("exactProduct mul(7,2)=3") == 1
+
+
+def verify_zero_witness(project):
+    result = replay(project, ":zeroWitness")
+    result.check_returncode()
+    assert stages(result.stdout, ":zeroWitness") == [
+        f"komust: {stage} :zeroWitness exit=0 tests=1"
+        for stage in ("original", "literal", "restored")
+    ]
+    assert result.stdout.count("zeroDivisorWitness mul(7,0)=returned 0 trace=left,right") == 2
+    assert "zeroDivisorWitness mul(7,0)=threw java.lang.ArithmeticException trace=left,right" in result.stdout
+
+
+def verify_ir(project):
+    for mode in ("inactive", "active"):
+        result = gradle(project, [
+            ":test", ":zeroWitness", "--continue", "--rerun-tasks", "--no-build-cache",
+        ], ir=mode)
+        assert "/komust/classes/main/" in result.stdout
+        if mode == "inactive":
+            result.check_returncode()
+            assert "MathTest > exactProduct() PASSED" in result.stdout
+            assert "MathTest > positiveProduct() PASSED" in result.stdout
+            assert "positiveProduct mul(7,2)=14" in result.stdout
+            assert "mode=inactive activeId=null" in result.stdout
+            assert "zeroDivisorWitness mul(7,0)=returned 0 trace=left,right" in result.stdout
+        else:
+            assert result.returncode != 0
+            assert "MathTest > exactProduct() FAILED" in result.stdout
+            assert "MathTest > positiveProduct() PASSED" in result.stdout
+            assert "positiveProduct mul(7,2)=3" in result.stdout
+            assert "expected: <14> but was: <3>" in result.stdout
+            assert "ARITH_TIMES_TO_DIV" in result.stdout
+            assert "zeroDivisorWitness mul(7,0)=returned 1 trace=right" in result.stdout
+    print("Arithmetic IR qualification: unsupported (zero-divisor behavior differs).", flush=True)
+
+
+def verify_baseline_stops(project):
+    result = replay(project, ":emptyTest")
+    assert result.returncode != 0
+    assert "baseline is unhealthy: no passing tests executed" in result.stdout
+    assert stages(result.stdout, ":emptyTest") == ["komust: original :emptyTest exit=0 tests=0"]
+    test = project / "src/test/kotlin/example/MathTest.kt"
+    test.write_text(test.read_text().replace("assertEquals(14, value)", "assertEquals(999, value)"))
+    result = replay(project)
+    assert result.returncode != 0
+    assert "baseline is unhealthy: Gradle exited with 1" in result.stdout
+    assert stages(result.stdout, ":test") == ["komust: original :test exit=1 tests=2"]
+
+
+def main():
+    gradle(ROOT, PUBLISH).check_returncode()
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    print(f"Komust checkout {revision}. Pins: Kotlin 2.4.0, Gradle 9.7.1, JDK 21, JUnit 6.1.3.", flush=True)
+    with tempfile.TemporaryDirectory(prefix="komust-arithmetic-") as temp:
+        project = Path(temp) / "consumer"
+        shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns("strong"))
+        shutil.copy2(ROOT / "gradlew", project)
+        shutil.copytree(ROOT / "gradle/wrapper", project / "gradle/wrapper")
+        original_source = (project / SOURCE).read_bytes()
+        classes = project / "build/classes/kotlin/main"
+        classes.mkdir(parents=True)
+        sentinel = classes / "already-present"
+        sentinel.write_bytes(b"developer output")
+        verify_weak(project)
+        shutil.copy2(FIXTURE / "strong/MathTest.kt", project / "src/test/kotlin/example/MathTest.kt")
+        verify_strong(project)
+        verify_strong(project)
+        verify_zero_witness(project)
+        verify_baseline_stops(project)
+        assert (project / SOURCE).read_bytes() == original_source
+        assert list(classes.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"developer output"
+        shutil.copy2(FIXTURE / "strong/MathTest.kt", project / "src/test/kotlin/example/MathTest.kt")
+        verify_ir(project)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Exercise verified mutation testing from the public Gradle task."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+MAVEN = Path(os.environ.get("KOMUST_REPLAY_TEST_MAVEN", ROOT / "build/test-maven"))
+FIXTURE = ROOT / "qualification/authored-catalog"
+FLAGS = [value for value in sys.argv[1:] if value not in ("--ir-only", "--duplicate-control")]
+
+
+def gradle(project, *arguments):
+    return subprocess.run(
+        ["./gradlew", *arguments, "--console=plain", "--no-daemon", *FLAGS],
+        cwd=project, text=True, check=True,
+    )
+
+
+with tempfile.TemporaryDirectory(prefix="komust-verified-routing-") as scratch:
+    project = Path(scratch)
+    shutil.copytree(FIXTURE, project, dirs_exist_ok=True, ignore=shutil.ignore_patterns("build", ".gradle", ".kotlin"))
+    shutil.copy2(ROOT / "gradlew", project)
+    shutil.copytree(ROOT / "gradle/wrapper", project / "gradle/wrapper")
+    (project / "gradle.properties").write_text(
+        f"komustTestMavenRepo={MAVEN.absolute()}\nkotlin.compiler.execution.strategy=in-process\n"
+    )
+    if "--ir-only" in sys.argv:
+        matrix = project / "frozen.json"
+        matrix.write_text(json.dumps([
+            record for record in json.loads(matrix.read_text()) if record["key"] == "logic"
+        ]))
+        for source in (project / "src/main/kotlin/bench").glob("*.kt"):
+            if source.name != "logic.kt":
+                source.unlink()
+        (project / "src/test/kotlin/probe/IdentityTest.kt").unlink()
+    subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
+    if "--ir-only" not in sys.argv:
+        gradle(project, "mutationTest", "--verified", "--files", "**/arithmetic.kt")
+        report = json.loads((project / "build/komust/verified-report.json").read_text())
+        finding, = (
+            finding for finding in report["findings"]
+            if finding["edit"]["original"] == "left() * right()" and finding["edit"]["replacement"] == "left() / right()"
+        )
+        assert finding["backend"] == "literal" and finding["routingReason"], finding
+        assert finding["verdict"]["status"] == "KILLED" and finding["verdict"]["taskPath"] == ":test", finding
+
+    gradle(project, "mutationTest", "--verified", "--files", "**/logic.kt")
+    report = json.loads((project / "build/komust/verified-report.json").read_text())
+    finding, = report["findings"]
+    assert finding["backend"] == "ir" and "Exact span" in finding["routingReason"], finding
+    assert finding["verdict"]["status"] == "KILLED", finding
+    assert finding["verdict"]["evidenceStage"] == "IR_ACTIVE", finding
+    evidence = json.loads((project / "build/komust" / finding["evidence"]).read_text())
+    assert {run["stage"] for run in evidence["runs"]} == {
+        "ORIGINAL", "LITERAL", "CONFIRMATION", "RESTORED",
+        "IR_INACTIVE", "IR_ACTIVE", "IR_INACTIVE_CONFIRMATION", "IR_ACTIVE_CONFIRMATION",
+    }, evidence
+
+    active = next(run for run in evidence["runs"] if run["stage"] == "IR_ACTIVE")
+    assert any(
+        event["id"] == finding["verdict"]["eventId"] and event["outcome"] == "FAILED"
+        for event in active["events"]
+    ), evidence
+
+    if "--duplicate-control" in sys.argv:
+        source = project / "src/main/kotlin/bench/logic.kt"
+        twin = project / "src/main/kotlin/also/logic.kt"
+        twin.parent.mkdir()
+        twin.write_text(source.read_text().replace("package bench", "package also"))
+        gradle(project, "mutationTest", "--verified", "--files", "**/bench/logic.kt")
+        report = json.loads((project / "build/komust/verified-report.json").read_text())
+        finding, = report["findings"]
+        assert finding["backend"] == "literal" and "Duplicate IR activation ID" in finding["routingReason"], finding

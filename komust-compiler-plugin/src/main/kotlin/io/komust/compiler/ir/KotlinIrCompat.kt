@@ -1,15 +1,31 @@
 package io.komust.compiler.ir
 
+import io.komust.compiler.AuthoredOperator
 import io.komust.compiler.MutationOperatorId
 import io.komust.compiler.MutationScopeFilter
 import io.komust.compiler.OperatorConfig
 import io.komust.compiler.WovenMutant
+import io.komust.scope.AuthoredEdit
+import io.komust.scope.ProductionKotlinFilter
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+import org.jetbrains.kotlin.ir.IrBuiltIns
+import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.backend.common.IrElementTransformerVoidWithContext
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.cli.extensionsStorage
+import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles
+import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment
+import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer
+import org.jetbrains.kotlin.com.intellij.openapi.util.TextRange
+import org.jetbrains.kotlin.com.intellij.psi.PsiComment
+import org.jetbrains.kotlin.com.intellij.psi.PsiElement
+import org.jetbrains.kotlin.com.intellij.psi.PsiRecursiveElementWalkingVisitor
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CommonConfigurationKeys
 import org.jetbrains.kotlin.config.CompilerConfiguration
@@ -41,6 +57,7 @@ import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrConstructorCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrThrow
@@ -68,16 +85,38 @@ import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
+import org.jetbrains.kotlin.ir.util.hasDefaultValue
 import org.jetbrains.kotlin.ir.util.isAnnotationClass
 import org.jetbrains.kotlin.ir.util.parentClassOrNull
 import org.jetbrains.kotlin.ir.util.patchDeclarationParents
+import org.jetbrains.kotlin.ir.util.primaryConstructor
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
 import org.jetbrains.kotlin.load.kotlin.PackagePartClassUtils
 import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
-import java.io.File
+import org.jetbrains.kotlin.psi.KtBinaryExpression
+import org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS
+import org.jetbrains.kotlin.psi.KtCallExpression
+import org.jetbrains.kotlin.psi.KtClassInitializer
+import org.jetbrains.kotlin.psi.KtConstructor
+import org.jetbrains.kotlin.psi.KtDeclaration
+import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtNameReferenceExpression
+import org.jetbrains.kotlin.psi.KtNamedDeclaration
+import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtProperty
+import org.jetbrains.kotlin.psi.KtPropertyAccessor
+import org.jetbrains.kotlin.psi.KtPsiFactory
+import org.jetbrains.kotlin.psi.KtQualifiedExpression
+import org.jetbrains.kotlin.psi.KtValueArgument
+import org.jetbrains.kotlin.psi.KtValueArgumentList
+import org.jetbrains.kotlin.psi.KtWhenExpression
 
 /**
  * The compat-shim seam.
@@ -141,6 +180,320 @@ internal object KotlinIrCompat {
         extension: IrGenerationExtension,
     ) {
         with(storage) { IrGenerationExtension.registerExtension(extension) }
+    }
+
+    @OptIn(org.jetbrains.kotlin.K1Deprecation::class, CompilerConfiguration.Internals::class)
+    fun discoverAuthoredEdits(
+        module: IrModuleFragment,
+        irBuiltIns: IrBuiltIns,
+        root: Path,
+        modulePath: String,
+        sourceSet: String,
+        scope: MutationScopeFilter,
+        operators: Set<AuthoredOperator>,
+    ): List<AuthoredEdit> {
+        val disposable = Disposer.newDisposable("komust authored source")
+        try {
+            val configuration = CompilerConfiguration().apply {
+                put(CommonConfigurationKeys.MESSAGE_COLLECTOR_KEY, MessageCollector.NONE)
+                // The nested environment only parses PSI and has no compiler plugins of its own.
+                extensionsStorage = CompilerPluginRegistrar.ExtensionStorage()
+            }
+            val environment = KotlinCoreEnvironment.createForProduction(
+                disposable, configuration, EnvironmentConfigFiles.JVM_CONFIG_FILES,
+            )
+            val factory = KtPsiFactory(environment.project, markGenerated = false)
+            val filter = ProductionKotlinFilter()
+            val repository = root.toRealPath()
+            return module.files.flatMap { file ->
+                val compilerPath = Path.of(filePath(file))
+                if (!Files.isRegularFile(compilerPath)) return@flatMap emptyList()
+                val source = compilerPath.toRealPath()
+                if (!source.startsWith(repository)) return@flatMap emptyList()
+                val path = repository.relativize(source).joinToString("/")
+                if (!filter.accepts(path) || file.hasAuthoredSuppression()) return@flatMap emptyList()
+                val text = Files.readString(source)
+                val normalized = AuthoredSource(text)
+                val psi = factory.createFile(source.fileName.toString(), normalized.text)
+                AuthoredFile(file, irBuiltIns, psi, normalized, operators).discover().mapNotNull { (site, operator, replacement) ->
+                    val declaration = enclosingAuthoredDeclaration(site) ?: return@mapNotNull null
+                    val range = declaration.textRange
+                    if (!scope.enclosesAuthoredChange(path, normalized.line(range.startOffset), normalized.line(range.endOffset - 1))) {
+                        return@mapNotNull null
+                    }
+                    val span = site.textRange
+                    val start = normalized.originalOffset(span.startOffset)
+                    val end = normalized.originalOffset(span.endOffset)
+                    val original = text.substring(start, end)
+                    AuthoredEdit.create(
+                        modulePath, sourceSet, path, authoredDeclarationName(declaration), start, end,
+                        original, normalized.matchLineSeparators(replacement), operator.slug,
+                        if (operator.experimental) "experimental" else "default",
+                    )
+                }
+            }.distinctBy(AuthoredEdit::id).sortedWith(
+                compareBy(AuthoredEdit::path, AuthoredEdit::startOffset, AuthoredEdit::endOffset, AuthoredEdit::operator, AuthoredEdit::replacement),
+            )
+        } finally {
+            Disposer.dispose(disposable)
+        }
+    }
+
+    private data class AuthoredSite(val element: PsiElement, val operator: AuthoredOperator, val replacement: String)
+
+    private class AuthoredFile(
+        private val file: IrFile,
+        private val irBuiltIns: IrBuiltIns,
+        private val psi: KtFile,
+        private val source: AuthoredSource,
+        private val operators: Set<AuthoredOperator>,
+    ) {
+        private val calls = mutableMapOf<Int, MutableList<IrCall>>()
+        private val exhaustive = mutableSetOf<TextRange>()
+        private val enumResults = mutableMapOf<Int, MutableList<IrGetEnumValue>>()
+        private val suppressed = mutableListOf<TextRange>()
+        private val ignored = mutableSetOf<Int>()
+
+        fun discover(): List<AuthoredSite> {
+            file.acceptVoid(object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    if (element is IrDeclaration && element.hasAuthoredSuppression()) {
+                        element.authoredRange()?.let(suppressed::add)
+                    }
+                    if (element is IrCall) {
+                        if (isProtectedCall(element, irBuiltIns)) {
+                            element.authoredRange()?.let(suppressed::add)
+                            return
+                        }
+                        calls.getOrPut(element.endOffset, ::mutableListOf).add(element)
+                    }
+                    if (element is IrWhen && element.isAuthoredExhaustiveWhen()) {
+                        element.authoredRange()?.let(exhaustive::add)
+                    }
+                    if (element is IrGetEnumValue) {
+                        enumResults.getOrPut(element.endOffset, ::mutableListOf).add(element)
+                    }
+                    element.acceptChildrenVoid(this)
+                }
+            })
+
+            val sites = mutableListOf<AuthoredSite>()
+            psi.accept(object : PsiRecursiveElementWalkingVisitor() {
+                override fun visitElement(element: PsiElement) {
+                    when (element) {
+                        is PsiComment -> if (element.text.startsWith("//") && "komust:ignore" in element.text) {
+                            ignored += source.line(element.textRange.startOffset)
+                        }
+                        is KtBinaryExpression -> binaryEdit(element)?.let(sites::add)
+                        is KtBinaryExpressionWithTypeRHS -> if (element.operationReference.text == "as?") {
+                            sites += rewrite(element, element.operationReference, "as", AuthoredOperator.CAST)
+                        }
+                        is KtWhenExpression -> sites += branchEdits(element)
+                        is KtCallExpression -> sites += argumentEdits(element)
+                    }
+                    super.visitElement(element)
+                }
+            })
+            return sites.filter { (element, operator) ->
+                val span = element.textRange
+                val line = source.line(span.startOffset)
+                operator in operators && line !in ignored && line - 1 !in ignored &&
+                    suppressed.none { it.contains(span) } &&
+                    generateSequence(element.parent) { it.parent }.none { it is KtPropertyAccessor }
+            }
+        }
+
+        private fun binaryEdit(expression: KtBinaryExpression): AuthoredSite? {
+            val token = expression.operationReference
+            return when (token.text) {
+                "*", "/", "%", "+", "-" -> {
+                    val builtin = calls[expression.textRange.endOffset].orEmpty().any { call ->
+                        call.startOffset == expression.textRange.startOffset &&
+                            call.symbol.owner.parentClassOrNull?.fqNameWhenAvailable?.asString() in AUTHORED_ARITHMETIC_TYPES
+                    }
+                    if (!builtin) return null
+                    val replacement = when (token.text) {
+                        "*", "%" -> "/"
+                        "/" -> "*"
+                        "+" -> "-"
+                        else -> "+"
+                    }
+                    rewrite(expression, token, replacement, AuthoredOperator.ARITHMETIC)
+                }
+                ">=" -> rewrite(expression, token, ">", AuthoredOperator.RELATIONAL)
+                ".." -> rewrite(expression, token, "..<", AuthoredOperator.RANGE)
+                "&&", "||" -> {
+                    val replacement = if (token.text == "&&") "||" else "&&"
+                    val edit = rewrite(expression, token, replacement, AuthoredOperator.LOGIC)
+                    if (expression.parent is KtBinaryExpression) edit.copy(replacement = "(${edit.replacement})") else edit
+                }
+                "?:" -> expression.right?.let { AuthoredSite(expression, AuthoredOperator.ELVIS, it.text) }
+                else -> null
+            }
+        }
+
+        private fun branchEdits(expression: KtWhenExpression): List<AuthoredSite> {
+            if (expression.textRange !in exhaustive || expression.entries.any { it.isElse }) return emptyList()
+            // Copy only a resolved enum value. Moving arbitrary expressions could
+            // capture another branch's smart cast or local bindings.
+            val entries = expression.entries.mapNotNull { entry ->
+                val body = entry.expression ?: return@mapNotNull null
+                // K2 gives Action.RETRY's enum value the span of RETRY alone.
+                val span = body.textRange
+                val value = enumResults[span.endOffset].orEmpty().singleOrNull { it.startOffset >= span.startOffset }
+                    ?: return@mapNotNull null
+                Triple(entry, body, value)
+            }
+            return entries.mapNotNull { (entry, body, original) ->
+                val replacement = entries.lastOrNull { (_, _, other) ->
+                    other.symbol != original.symbol && other.type == original.type
+                } ?: return@mapNotNull null
+                rewrite(entry, body, replacement.second.text, AuthoredOperator.BRANCH)
+            }
+        }
+
+        private fun argumentEdits(expression: KtCallExpression): List<AuthoredSite> {
+            val list = expression.valueArgumentList ?: return emptyList()
+            if (list.arguments.isEmpty() || expression.lambdaArguments.isNotEmpty()) return emptyList()
+            val qualified = (expression.parent as? KtQualifiedExpression)
+                ?.takeIf { it.selectorExpression == expression }
+            val site = qualified ?: expression
+            val name = (expression.calleeExpression as? KtNameReferenceExpression)?.getReferencedName() ?: return emptyList()
+            if (name in AUTHORED_PROTECTED_CALLS) return emptyList()
+            val call = calls[site.textRange.endOffset].orEmpty().filter {
+                it.startOffset in site.textRange.startOffset..expression.textRange.startOffset &&
+                    it.symbol.owner.name.asString() == name
+            }.singleOrNull() ?: return emptyList()
+            val function = call.symbol.owner
+            val operator = if (name == "copy") {
+                if (!function.isGeneratedDataClassCopy()) return emptyList()
+                AuthoredOperator.COPY
+            } else {
+                AuthoredOperator.ARGUMENT
+            }
+
+            return list.arguments.mapIndexedNotNull { index, argument ->
+                val value = argument.getArgumentExpression() ?: return@mapIndexedNotNull null
+                val argumentName = argument.getArgumentName()?.asName
+                if (argumentName == null && (operator == AuthoredOperator.COPY || index != list.arguments.lastIndex)) {
+                    return@mapIndexedNotNull null
+                }
+                val canOmit = function.parameters.zip(call.arguments).any { (parameter, passed) ->
+                    parameter.kind == IrParameterKind.Regular && parameter.hasDefaultValue() &&
+                        (if (argumentName != null) parameter.name == argumentName else passed?.authoredRange() == value.textRange)
+                }
+                if (!canOmit || argument.isSpread) return@mapIndexedNotNull null
+                omitArgument(site, list.arguments, index)
+                    ?.let { (start, end) ->
+                        val range = site.textRange
+                        AuthoredSite(site, operator, site.text.removeRange(start - range.startOffset, end - range.startOffset))
+                    }
+            }
+        }
+
+        private fun omitArgument(site: KtExpression, arguments: List<KtValueArgument>, index: Int): Pair<Int, Int>? {
+            val argument = arguments[index].textRange
+            val start = arguments.getOrNull(index - 1)?.textRange?.endOffset
+            val end = arguments.getOrNull(index + 1)?.textRange?.startOffset
+            val list = arguments[index].parent as? KtValueArgumentList ?: return null
+            val close = list.rightParenthesis?.textRange?.startOffset ?: return null
+            // Remove a single adjacent separator. Keep comments out of the edit
+            // rather than silently deleting the author's explanation.
+            val span = when {
+                end != null -> argument.startOffset to end
+                start != null -> start to argument.endOffset
+                else -> argument.startOffset to close
+            }
+            val prefix = source.text.substring(span.first, argument.startOffset)
+            val suffix = source.text.substring(argument.endOffset, span.second)
+            if ((prefix + suffix).any { !it.isWhitespace() && it != ',' }) return null
+            return span.takeIf { site.textRange.contains(TextRange(it.first, it.second)) }
+        }
+    }
+
+    private val AUTHORED_PROTECTED_CALLS = setOf("TODO", "require", "requireNotNull", "check", "checkNotNull")
+    private val AUTHORED_ARITHMETIC_TYPES = setOf("Byte", "Short", "Int", "Long", "Float", "Double")
+        .mapTo(mutableSetOf()) { "kotlin.$it" }
+
+    private fun rewrite(site: PsiElement, target: PsiElement, replacement: String, operator: AuthoredOperator): AuthoredSite {
+        val start = target.textRange.startOffset - site.textRange.startOffset
+        return AuthoredSite(site, operator, site.text.replaceRange(start, start + target.textLength, replacement))
+    }
+
+    private fun IrElement.authoredRange(): TextRange? =
+        if (startOffset >= 0 && endOffset > startOffset) TextRange(startOffset, endOffset) else null
+
+    private fun IrAnnotationContainer.hasAuthoredSuppression(): Boolean =
+        annotations.any { it.type.classFqName == FqName("io.komust.runtime.SuppressMutations") }
+
+    private fun IrWhen.isAuthoredExhaustiveWhen(): Boolean {
+        if (origin != IrStatementOrigin.WHEN) return false
+        return when (val result = branches.lastOrNull()?.result) {
+            is IrThrow -> (result.value as? IrConstructorCall)?.type?.classFqName?.asString() == "kotlin.NoWhenBranchMatchedException"
+            is IrCall -> result.symbol.owner.name.asString().equals("noWhenBranchMatchedException", ignoreCase = true)
+            else -> false
+        }
+    }
+
+    private fun IrSimpleFunction.isGeneratedDataClassCopy(): Boolean {
+        val owner = parent as? IrClass ?: return false
+        if (!owner.isData || returnType.classOrNull != owner.symbol) return false
+        if (origin == IrDeclarationOrigin.GENERATED_DATA_CLASS_MEMBER) return true
+        // Deserialized library members need not retain a generated IR origin.
+        // Kotlin disallows an authored copy with the data class primary
+        // constructor signature, so align that signature on the resolved member.
+        val constructor = owner.primaryConstructor ?: return false
+        val parameters = parameters.filter { it.kind == IrParameterKind.Regular }
+        val primary = constructor.parameters.filter { it.kind == IrParameterKind.Regular }
+        return parameters.isNotEmpty() && parameters.size == primary.size &&
+            this.parameters.count { it.kind != IrParameterKind.Regular } == 1 &&
+            this.parameters.first().kind == IrParameterKind.DispatchReceiver &&
+            parameters.zip(primary).all { (copy, source) ->
+                copy.name == source.name && copy.type == source.type && copy.hasDefaultValue()
+            }
+    }
+
+    private fun enclosingAuthoredDeclaration(site: PsiElement): KtDeclaration? =
+        generateSequence(site.parent) { it.parent }.firstNotNullOfOrNull {
+            when (it) {
+                is KtNamedFunction -> it.takeUnless { function -> function.isLocal }
+                is KtProperty -> it.takeUnless { property -> property.isLocal }
+                is KtConstructor<*> -> it
+                is KtClassInitializer -> it
+                else -> null
+            }
+        }
+
+    private fun authoredDeclarationName(declaration: KtDeclaration): String = when (declaration) {
+        is KtNamedDeclaration -> declaration.fqName?.asString() ?: declaration.name ?: "<anonymous>"
+        is KtClassInitializer -> "${declaration.containingDeclaration.name}.<init>"
+        else -> "<init>"
+    }
+
+    /** PSI and the compiler normalize line separators, but a replay patches the original bytes. */
+    private class AuthoredSource(original: String) {
+        private val crlf = "\r\n" in original
+        private val offsets = mutableListOf<Int>()
+        val text = buildString {
+            var index = 0
+            while (index < original.length) {
+                offsets += index
+                val character = original[index++]
+                if (character == '\r' && original.getOrNull(index) == '\n') index++
+                append(if (character == '\r') '\n' else character)
+            }
+            offsets += original.length
+        }
+        private val lineEnds = text.indices.filter { text[it] == '\n' }
+
+        fun originalOffset(offset: Int): Int = offsets[offset]
+
+        fun line(offset: Int): Int {
+            val index = lineEnds.binarySearch(offset)
+            return if (index >= 0) index + 1 else -index
+        }
+
+        fun matchLineSeparators(value: String): String = if (crlf) value.replace("\n", "\r\n") else value
     }
 
     // --- Source-location primitives ----------------------------------------
@@ -218,6 +571,16 @@ internal object KotlinIrCompat {
 
     /** Callees komust never removes as a void call (ADR-0001 skip-list). */
     private val SKIPPED_CALL_NAMES = setOf("TODO", "require", "check", "error", "assert")
+
+    /**
+     * ADR-0001 protects the whole call and its arguments, including the compiler builtin for `!!`.
+     */
+    private fun isProtectedCall(call: IrCall, irBuiltIns: IrBuiltIns): Boolean {
+        if (call.symbol == irBuiltIns.checkNotNullSymbol) return true
+        val callee = call.symbol.owner
+        return callee.name.asString() in SKIPPED_CALL_NAMES && callee.parentClassOrNull == null &&
+            callee.fqNameWhenAvailable?.asString()?.startsWith("kotlin.") == true
+    }
 
     /**
      * A single mutant the weaver could inject at the site under the cursor:
@@ -305,7 +668,7 @@ internal object KotlinIrCompat {
         override fun visitCall(expression: IrCall): IrExpression {
             // Skip-list: `!!`, `require`/`check`/`error`/`TODO()`/`assert` — leave
             // the call *and everything inside its arguments* untouched (ADR-0001).
-            if (isProtectedCall(expression)) return expression
+            if (isProtectedCall(expression, irBuiltIns)) return expression
 
             val savedRawArgs = rawArgs
             rawArgs = if (looksLikeBinaryOperator(expression)) {
@@ -814,6 +1177,7 @@ internal object KotlinIrCompat {
                     ordinal = ordinal,
                     binaryClassName = binaryClassName(enclosingClass(), file),
                     startOffset = original.startOffset,
+                    endOffset = original.endOffset,
                     endLine = enclosing?.endLine ?: line,
                     enclosingSymbol = enclosing?.name ?: fileName,
                 )
@@ -930,19 +1294,6 @@ internal object KotlinIrCompat {
                 }
             }
             return false
-        }
-
-        /**
-         * `!!` and the stdlib assertions `require` / `check` / `error` / `TODO()`
-         * / `assert` — ADR-0001 protects the whole call and everything inside its
-         * arguments, so the weaver does not recurse into a match.
-         */
-        private fun isProtectedCall(call: IrCall): Boolean {
-            if (call.symbol == irBuiltIns.checkNotNullSymbol) return true
-            val callee = call.symbol.owner
-            if (callee.name.asString() !in SKIPPED_CALL_NAMES) return false
-            return callee.parentClassOrNull == null &&
-                callee.fqNameWhenAvailable?.asString()?.startsWith("kotlin.") == true
         }
 
         /**

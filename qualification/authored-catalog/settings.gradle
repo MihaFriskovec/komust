@@ -1,0 +1,16 @@
+pluginManagement {
+    repositories {
+        def staged = providers.gradleProperty('komustTestMavenRepo').orNull
+        if (staged) maven { url = uri(staged) }
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositories {
+        def staged = providers.gradleProperty('komustTestMavenRepo').orNull
+        if (staged) maven { url = uri(staged) }
+        mavenCentral()
+    }
+}
+rootProject.name = 'authored-catalog-qualification'

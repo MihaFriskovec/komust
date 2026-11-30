@@ -59,6 +59,7 @@ internal data class WovenMutant(
      * for an `init` block; the file base name when no enclosing member is found.
      */
     val enclosingSymbol: String = fileName,
+    val endOffset: Int = startOffset,
 ) {
     /** The stable key string: `<file>:<line>:<col>:<token>#<ordinal>`. */
     val id: String = "$fileName:$line:$column:$token#$ordinal"

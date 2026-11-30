@@ -44,6 +44,9 @@ public abstract class KomustExtension @Inject constructor(objects: ObjectFactory
      */
     public abstract val sourceSets: ListProperty<String>
 
+    /** Ordinary Gradle Test task paths used for verified Kotlin/JVM mutation testing. */
+    public abstract val verifiedTestTasks: ListProperty<String>
+
     /** Operator tier + per-operator enable/disable (ADR-0001, #4). */
     public val operators: Operators = objects.newInstance(Operators::class.java)
 
