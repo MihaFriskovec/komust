@@ -22,6 +22,9 @@ abstract class VerifyCentralBundleTask : DefaultTask() {
     @get:InputFile
     abstract val publicKey: RegularFileProperty
 
+    @get:InputFile
+    abstract val manifest: RegularFileProperty
+
     @get:Input
     abstract val publicGroup: Property<String>
 
@@ -41,6 +44,7 @@ abstract class VerifyCentralBundleTask : DefaultTask() {
                 bundle.get().asFile.toPath(),
                 publicGroup.get(),
                 publicVersion.get(),
+                QualificationManifest.read(manifest.get().asFile.toPath()),
             ) { primary, signature ->
                 val index = sequence.incrementAndGet()
                 val primaryFile = home.resolve("primary-$index")
@@ -54,7 +58,7 @@ abstract class VerifyCentralBundleTask : DefaultTask() {
             Files.writeString(
                 report,
                 "Verified ${sequence.get()} signed primary files for exactly " +
-                    "komust-compiler-plugin, komust-engine, and komust-scope.\n",
+                    "komust-compiler-plugin, komust-engine, and komust-scope against the qualification manifest.\n",
             )
         } finally {
             home.toFile().deleteRecursively()

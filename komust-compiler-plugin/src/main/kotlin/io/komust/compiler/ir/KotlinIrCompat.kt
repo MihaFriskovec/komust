@@ -52,6 +52,7 @@ import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
@@ -85,7 +86,6 @@ import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
-import org.jetbrains.kotlin.ir.util.hasDefaultValue
 import org.jetbrains.kotlin.ir.util.isAnnotationClass
 import org.jetbrains.kotlin.ir.util.parentClassOrNull
 import org.jetbrains.kotlin.ir.util.patchDeclarationParents
@@ -379,7 +379,7 @@ internal object KotlinIrCompat {
                     return@mapIndexedNotNull null
                 }
                 val canOmit = function.parameters.zip(call.arguments).any { (parameter, passed) ->
-                    parameter.kind == IrParameterKind.Regular && parameter.hasDefaultValue() &&
+                    parameter.kind == IrParameterKind.Regular && parameter.hasDefaultArgument() &&
                         (if (argumentName != null) parameter.name == argumentName else passed?.authoredRange() == value.textRange)
                 }
                 if (!canOmit || argument.isSpread) return@mapIndexedNotNull null
@@ -435,6 +435,15 @@ internal object KotlinIrCompat {
         }
     }
 
+    // Kotlin 2.5 changed the binary signature of IrValueParameter.hasDefaultValue.
+    private fun IrValueParameter.hasDefaultArgument(visited: MutableSet<IrValueParameter> = mutableSetOf()): Boolean {
+        if (!visited.add(this)) return false
+        if (defaultValue != null) return true
+        return (parent as? IrSimpleFunction)?.overriddenSymbols.orEmpty().any { overridden ->
+            overridden.owner.parameters[indexInParameters].hasDefaultArgument(visited)
+        }
+    }
+
     private fun IrSimpleFunction.isGeneratedDataClassCopy(): Boolean {
         val owner = parent as? IrClass ?: return false
         if (!owner.isData || returnType.classOrNull != owner.symbol) return false
@@ -449,7 +458,7 @@ internal object KotlinIrCompat {
             this.parameters.count { it.kind != IrParameterKind.Regular } == 1 &&
             this.parameters.first().kind == IrParameterKind.DispatchReceiver &&
             parameters.zip(primary).all { (copy, source) ->
-                copy.name == source.name && copy.type == source.type && copy.hasDefaultValue()
+                copy.name == source.name && copy.type == source.type && copy.hasDefaultArgument()
             }
     }
 

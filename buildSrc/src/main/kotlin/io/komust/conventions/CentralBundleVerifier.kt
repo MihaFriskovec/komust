@@ -18,6 +18,7 @@ object CentralBundleVerifier {
         bundle: Path,
         group: String,
         version: String,
+        manifest: QualificationManifestDocument? = null,
         verifySignature: (primary: ByteArray, signature: ByteArray) -> Unit,
     ) {
         ZipFile(bundle.toFile()).use { zip ->
@@ -37,6 +38,13 @@ object CentralBundleVerifier {
                 "Central bundle versions must all be $version, found ${coordinates.map { it.second }.toSet()}"
             }
 
+            val qualified = manifest?.coordinates?.filter { it.coordinate.artifact in centralArtifacts }
+                ?.associateBy { it.coordinate }
+            if (qualified != null) {
+                require(qualified.keys == centralArtifacts.map { QualificationCoordinate(group, it, version) }.toSet()) {
+                    "Qualification manifest does not describe the Central coordinates in this bundle"
+                }
+            }
             centralArtifacts.forEach { artifact ->
                 val directory = "$prefix$artifact/$version/"
                 val primary = files.keys.filter { path ->
@@ -50,8 +58,19 @@ object CentralBundleVerifier {
                     "$artifact must contain one main JAR"
                 }
 
+                val expectedFiles = qualified?.getValue(QualificationCoordinate(group, artifact, version))
+                    ?.files?.associateBy { directory + it.name }
+                require(expectedFiles == null || primary.toSet() == expectedFiles.keys) {
+                    "$artifact files differ from the qualified candidate"
+                }
                 primary.forEach { path ->
                     val content = files.getValue(path)
+                    expectedFiles?.getValue(path)?.let { expected ->
+                        val sha256 = MessageDigest.getInstance("SHA-256").digest(content).toHex()
+                        require(content.size.toLong() == expected.size && sha256 == expected.sha256) {
+                            "$path differs from the qualified candidate"
+                        }
+                    }
                     val signature = files["$path.asc"] ?: error("$path is missing its detached signature")
                     verifySignature(content, signature)
                     checksums.forEach { (suffix, algorithm) ->

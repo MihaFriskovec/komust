@@ -1,10 +1,13 @@
 package io.komust.conventions
 
+import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.io.path.outputStream
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -36,6 +39,30 @@ class CentralBundleVerifierTest {
         assertThrows(IllegalArgumentException::class.java) {
             CentralBundleVerifier.verify(bundle, "io.komust", version) { _, _ -> }
         }
+    }
+
+    @Test
+    fun `rejects a signed and checksummed bundle if its bytes differ from staging`() {
+        val bundle = bundle(expectedArtifacts)
+        val repository = directory.resolve("staged")
+        ZipFile(bundle.toFile()).use { zip ->
+            zip.entries().asSequence().filter { it.name.substringAfterLast('.') in setOf("jar", "pom", "module") }
+                .forEach { entry ->
+                    val target = repository.resolve(entry.name)
+                    Files.createDirectories(target.parent)
+                    zip.getInputStream(entry).use { Files.copy(it, target) }
+                }
+        }
+        val coordinates = expectedArtifacts.map { QualificationCoordinate("io.komust", it, version) }.toSet()
+        val manifest = QualificationManifest.generate(repository, "a".repeat(40), version, coordinates)
+        CentralBundleVerifier.verify(bundle, "io.komust", version, manifest) { _, _ -> }
+
+        Files.writeString(repository.resolve("io/komust/komust-engine/$version/komust-engine-$version.pom"), "changed")
+        val changedManifest = QualificationManifest.generate(repository, "a".repeat(40), version, coordinates)
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            CentralBundleVerifier.verify(bundle, "io.komust", version, changedManifest) { _, _ -> }
+        }
+        assertTrue(error.message.orEmpty().contains("differs from the qualified candidate"))
     }
 
     private fun bundle(artifacts: Set<String>, corrupt: String? = null): Path {

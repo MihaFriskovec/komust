@@ -37,6 +37,7 @@ class ScopeResolverGitTest {
     @Test
     fun `unstaged edit puts the changed lines in scope`() {
         val fixture = GitFixture.create(mapOf(fooKt to original))
+        fixture.git("config", "diff.mnemonicPrefix", "true")
         fixture.checkoutNewBranch("feature")
         fixture.write(fooKt, original.replace("fun b(): Int = 2", "fun b(): Int = 22"))
 

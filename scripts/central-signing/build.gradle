@@ -1,0 +1,15 @@
+plugins {
+    id 'signing'
+}
+
+tasks.register('signCandidate') {
+    doLast {
+        def key = providers.environmentVariable('KOMUST_CENTRAL_SIGNING_KEY').get()
+        def password = providers.environmentVariable('KOMUST_CENTRAL_SIGNING_PASSWORD').orElse('').get()
+        signing.useInMemoryPgpKeys(key, password)
+        def repository = file(providers.gradleProperty('candidateSigningDirectory').get())
+        fileTree(repository).matching { include '**/*.jar', '**/*.pom', '**/*.module' }.files.each { artifact ->
+            signing.signatureType.sign(signing.signatory, artifact)
+        }
+    }
+}

@@ -2,7 +2,10 @@ package io.komust.engine.sweep.forked
 
 import io.komust.engine.sweep.forked.worker.WorkerMain
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -28,6 +31,7 @@ internal class ProcessWorkerLauncher(
     private val reloadableRoots: List<Path>,
     private val jvmArgs: List<String> = emptyList(),
     private val javaExecutable: Path = defaultJavaExecutable(),
+    private val startProcess: (List<String>) -> Process = { ProcessBuilder(it).start() },
 ) : WorkerLauncher {
 
     override fun launch(id: Int, sink: (WorkerEnvelope) -> Unit): WorkerHandle {
@@ -39,16 +43,36 @@ internal class ProcessWorkerLauncher(
             add(classpath.joinToString(File.pathSeparator))
             add(WORKER_MAIN_CLASS)
         }
-        val process = ProcessBuilder(command).start()
+        val process = startProcess(command)
+        val stopping = AtomicBoolean()
+
+        fun stop() {
+            if (stopping.compareAndSet(false, true)) process.destroyForcibly()
+        }
+
+        fun relay(stream: InputStream, onLine: (String) -> Unit) {
+            try {
+                stream.bufferedReader().forEachLine(onLine)
+            } catch (failure: IOException) {
+                // Process.destroyForcibly() can close pipes before the reader reaches EOF.
+                if (!stopping.get() && process.isAlive) {
+                    System.err.println("[komust worker $id] Could not read process output: ${failure.message}")
+                    stop()
+                }
+            }
+        }
 
         thread(isDaemon = true, name = "komust-worker-$id-stderr") {
-            process.errorStream.bufferedReader().forEachLine { System.err.println("[komust worker $id] $it") }
+            relay(process.errorStream) { System.err.println("[komust worker $id] $it") }
         }
         thread(isDaemon = true, name = "komust-worker-$id-stdout") {
-            process.inputStream.bufferedReader().forEachLine { line ->
-                WorkerMessage.parse(line)?.let { sink(WorkerEnvelope(id, WorkerEvent.Message(it))) }
+            try {
+                relay(process.inputStream) { line ->
+                    WorkerMessage.parse(line)?.let { sink(WorkerEnvelope(id, WorkerEvent.Message(it))) }
+                }
+            } finally {
+                sink(WorkerEnvelope(id, WorkerEvent.Exited(process.waitFor())))
             }
-            sink(WorkerEnvelope(id, WorkerEvent.Exited(process.waitFor())))
         }
 
         val stdin = process.outputStream.bufferedWriter()
@@ -66,7 +90,7 @@ internal class ProcessWorkerLauncher(
             }
 
             override fun kill() {
-                process.destroyForcibly()
+                stop()
             }
         }
     }

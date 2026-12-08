@@ -153,7 +153,9 @@ def gradle(project, evidence, args, flags, env):
     run_env = dict(env, KOMUST_QUALIFICATION_OUTPUT=str(evidence))
     command = ['./gradlew', '--no-daemon', '--console=plain', '--max-workers=1',
                '--no-build-cache', '--no-configuration-cache', *flags, *args]
-    invocation = dict(command=command, directory=str(project), kotlinVersion=env['KOMUST_QUALIFICATION_KOTLIN'])
+    invocation = dict(command=command, directory=str(project),
+                      kotlinVersion=env['KOMUST_QUALIFICATION_KOTLIN'],
+                      komustVersion=env['KOMUST_QUALIFICATION_VERSION'])
     write_json(evidence / 'invocation.json', invocation)
     peak = 0
     rss_samples = 0
@@ -261,7 +263,8 @@ def main():
     parser.add_argument('--archive', type=Path, help='optionally validate the preserved Experiment 7 version-evidence.zip')
     parser.add_argument('--evidence', required=True, type=Path, help='new output directory')
     parser.add_argument('--project', choices=SPECIMENS, action='append', help='defaults to all three scoped projects')
-    parser.add_argument('--kotlin', choices=['2.4.0', '2.4.21'], default='2.4.0')
+    parser.add_argument('--kotlin', choices=['2.4.0', '2.4.21', '2.5.0'], default='2.4.0')
+    parser.add_argument('--komust-version', default='0.1.0-SNAPSHOT', help='version staged in --maven-repo')
     parser.add_argument('--maven-repo', type=Path, default=ROOT / 'build/test-maven')
     parser.add_argument('--offline', action='store_true')
     parser.add_argument('--repeat', action='store_true', help='also measure unchanged and changed-helper requests')
@@ -275,7 +278,7 @@ def main():
             parser.error(f'unrecognized Experiment 7 evidence archive (SHA-256 {digest})')
     args.evidence = args.evidence.resolve()
     args.evidence.mkdir(parents=True)
-    env = dict(os.environ, KOMUST_QUALIFICATION_KOTLIN=args.kotlin,
+    env = dict(os.environ, KOMUST_QUALIFICATION_KOTLIN=args.kotlin, KOMUST_QUALIFICATION_VERSION=args.komust_version,
                KOMUST_REPLAY_TEST_MAVEN=str(args.maven_repo.resolve()))
     failed = False
     for name in dict.fromkeys(args.project or SPECIMENS):

@@ -5,7 +5,10 @@ import io.komust.scope.ScopeResolver
 import org.gradle.api.Project
 import org.gradle.api.attributes.Category
 import org.gradle.api.attributes.Usage
+import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.Provider
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
 import org.gradle.api.tasks.SourceSet
 import org.gradle.api.tasks.TaskProvider
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
@@ -291,8 +294,9 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         discoveryScope.configure { scope ->
             scope.projectDirectory.set(project.rootProject.layout.projectDirectory)
             scope.baseRef.set(extension.baseRef)
-            scope.scopeJson.set(project.layout.buildDirectory.file("komust/discovery-scope.json"))
-            scope.scopeMode.set(project.layout.buildDirectory.file("komust/discovery-scope.mode"))
+            // These are discovery inputs. Keep them outside mutationTest's output directory.
+            scope.scopeJson.set(project.layout.buildDirectory.file("$DISCOVERY_SCOPE_PATH.json"))
+            scope.scopeMode.set(project.layout.buildDirectory.file("$DISCOVERY_SCOPE_PATH.mode"))
             scope.allScope.set(discover.flatMap { it.allScope })
             scope.since.set(discover.flatMap { it.since })
             scope.files.set(discover.flatMap { it.files })
@@ -360,24 +364,21 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 }
             }
         }
-        val scopeBase = if (discovery) "discovery-scope" else "scope"
-        val scopeJson = project.layout.buildDirectory.file("komust/$scopeBase.json")
-        val scopeMode = project.layout.buildDirectory.file("komust/$scopeBase.mode")
+        val scopeBase = if (discovery) DISCOVERY_SCOPE_PATH else "komust/scope"
+        val scopeJson = project.layout.buildDirectory.file("$scopeBase.json")
+        val scopeMode = project.layout.buildDirectory.file("$scopeBase.mode")
+        val repositoryRoot = project.providers.of(DiscoveryRepositoryRoot::class.java) {
+            it.parameters.root.set(project.rootProject.layout.projectDirectory)
+        }
 
         return project.provider {
             buildList {
                 if (discovery) {
-                    val root = project.rootDir.toPath()
-                    val repository = try {
-                        ScopeResolver().repositoryRoot(root)
-                    } catch (_: ScopeResolutionException) {
-                        root // --all also works outside a Git checkout.
-                    }
                     val catalog = project.layout.buildDirectory.file("komust/authored-edits-main.json").get().asFile
                     add(SubpluginOption("authoredCatalog", catalog.absolutePath))
                     add(SubpluginOption("authoredModule", project.path))
                     add(SubpluginOption("authoredSourceSet", SourceSet.MAIN_SOURCE_SET_NAME))
-                    add(SubpluginOption("projectDir", repository.toString()))
+                    add(SubpluginOption("projectDir", repositoryRoot.get()))
                 } else {
                     val manifest = project.layout.buildDirectory.file("komust/mutants-main.json").get().asFile
                     add(SubpluginOption("manifest", manifest.absolutePath))
@@ -411,5 +412,21 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         /** The one dedicated mutation compilation — distinct from `main`, so `compileKotlin` stays mutant-free. */
         const val MUTATION_COMPILATION_NAME: String = "komust"
         const val DISCOVERY_COMPILATION_NAME: String = "komustDiscovery"
+        private const val DISCOVERY_SCOPE_PATH = "komust-discovery/scope"
+    }
+}
+
+internal abstract class DiscoveryRepositoryRoot : ValueSource<String, DiscoveryRepositoryRoot.Parameters> {
+    interface Parameters : ValueSourceParameters {
+        val root: DirectoryProperty
+    }
+
+    override fun obtain(): String {
+        val root = parameters.root.get().asFile.toPath()
+        return try {
+            ScopeResolver().repositoryRoot(root).toString()
+        } catch (_: ScopeResolutionException) {
+            root.toString() // --all also works outside a Git checkout.
+        }
     }
 }

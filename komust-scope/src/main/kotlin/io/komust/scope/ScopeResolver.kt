@@ -115,6 +115,7 @@ class ScopeResolver(private val config: ScopeConfig = ScopeConfig()) {
         val diff = git.runOrThrow(
             "-c", "core.quotePath=false",
             "diff", "--no-color", "--unified=0", "--diff-filter=d", "--find-renames",
+            "--src-prefix=a/", "--dst-prefix=b/",
             base, "--", "*.kt",
         )
         for (file in UnifiedDiffParser.parse(diff)) {

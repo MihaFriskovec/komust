@@ -1,4 +1,5 @@
 import io.komust.conventions.GenerateQualificationManifestTask
+import io.komust.conventions.PublicIdentity
 import io.komust.conventions.VerifyCentralBundleTask
 import io.komust.conventions.VerifyReleaseDocumentationTask
 import io.komust.conventions.VerifyQualificationManifestTask
@@ -36,13 +37,7 @@ val verifyCentralBundle = tasks.register<VerifyCentralBundleTask>("verifyCentral
         providers.gradleProperty("qualificationSigningPublicKey")
             .map { layout.projectDirectory.file(it) },
     )
-    publicGroup.set(providers.gradleProperty("komustPublicIdentity").map { identity ->
-        when (identity) {
-            "preferred" -> "io.komust"
-            "fallback" -> "io.github.mihafriskovec"
-            else -> throw GradleException("Unknown komustPublicIdentity '$identity'")
-        }
-    })
+    publicGroup.set(providers.gradleProperty("komustPublicIdentity").map { PublicIdentity.named(it).group })
     publicVersion.set(providers.gradleProperty("komustVersion"))
     verificationReport.set(layout.buildDirectory.file("nmcp/verification.txt"))
 }
@@ -112,31 +107,44 @@ val qualificationIdentity = providers.gradleProperty("komustPublicIdentity").map
 }
 val qualificationRepository = layout.buildDirectory.dir("qualification-repository")
 val qualificationManifest = layout.buildDirectory.file("qualification/qualification-manifest.json")
+val qualificationCommit = providers.exec {
+    commandLine("git", "rev-parse", "HEAD")
+}.standardOutput.asText.map(String::trim)
+val qualificationGitStatus = providers.exec {
+    commandLine("git", "status", "--porcelain=v1", "--untracked-files=all")
+}.standardOutput.asText
 
 val generateQualificationManifest = tasks.register<GenerateQualificationManifestTask>("generateQualificationManifest") {
     group = "publishing"
     description = "Records the immutable commit, coordinates, names, sizes, and SHA-256s of the staged candidate."
     dependsOn("stagePublications")
     repository.set(qualificationRepository)
-    candidateCommit.set(providers.exec {
-        commandLine("git", "rev-parse", "HEAD")
-    }.standardOutput.asText.map(String::trim))
+    candidateCommit.set(qualificationCommit.zip(qualificationGitStatus) { commit, status ->
+        if (status.isNotBlank()) {
+            throw GradleException("Qualification requires a clean checkout of the candidate commit")
+        }
+        commit
+    })
     publicGroup.set(qualificationIdentity.map { it.group })
     publicPluginId.set(qualificationIdentity.map { it.pluginId })
     publicVersion.set(providers.gradleProperty("komustVersion"))
     manifest.set(qualificationManifest)
 }
 
+verifyCentralBundle.configure {
+    manifest.set(generateQualificationManifest.flatMap { it.manifest })
+}
+
 tasks.register<VerifyQualificationManifestTask>("verifyQualificationManifest") {
     group = "verification"
     description = "Verifies staged or production publication bytes against the Qualification manifest."
-    dependsOn(generateQualificationManifest)
-    manifest.set(qualificationManifest)
-    repository.set(
-        providers.gradleProperty("qualificationRepository")
-            .map { layout.projectDirectory.dir(it) }
-            .orElse(qualificationRepository),
-    )
+    val externalRepository = providers.gradleProperty("qualificationRepository")
+    val externalManifest = providers.gradleProperty("qualificationManifest")
+    if (!externalRepository.isPresent && !externalManifest.isPresent) {
+        dependsOn(generateQualificationManifest)
+    }
+    manifest.set(externalManifest.map { layout.projectDirectory.file(it) }.orElse(qualificationManifest))
+    repository.set(externalRepository.map { layout.projectDirectory.dir(it) }.orElse(qualificationRepository))
     publicGroup.set(qualificationIdentity.map { it.group })
     publicPluginId.set(qualificationIdentity.map { it.pluginId })
     publicVersion.set(providers.gradleProperty("komustVersion"))

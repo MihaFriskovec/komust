@@ -1,0 +1,189 @@
+name: qualify-consumer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.stage.outputs.version }}
+      group: ${{ steps.stage.outputs.group }}
+      plugin-id: ${{ steps.stage.outputs.plugin-id }}
+      repository: ${{ steps.stage.outputs.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
+      - run: python3 -B -m unittest discover -s scripts/tests
+      - run: ./gradlew -p scripts/central-transport --warning-mode fail test
+      - id: stage
+        name: Stage plugin and implementation publications
+        run: |
+          version=$(sed -n 's/^komustVersion=//p' gradle.properties)
+          identity=$(sed -n 's/^komustPublicIdentity=//p' gradle.properties)
+          case "$identity" in
+            preferred) group=io.komust; plugin_id=io.komust ;;
+            github-fallback) group=io.github.mihafriskovec; plugin_id=io.github.mihafriskovec.komust ;;
+            *) exit 1 ;;
+          esac
+
+          if [[ "$version" == *-SNAPSHOT ]]; then
+            version="${version%-SNAPSHOT}-compat"
+            ./gradlew publishAllPublicationsToTestMavenRepository "-PkomustVersion=$version"
+            repository=build/test-maven
+          else
+            repository=build/qualification-repository
+            ./gradlew --warning-mode fail clean build :buildSrc:build verifyReleaseDocumentation
+            ./gradlew -p komust-example --warning-mode fail mutationTest --all
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("komust-example/build/komust/report.json").read_text())
+          expected = dict(total=41, killed=29, survived=3, noCoverage=9, timeout=0)
+          actual = report["run"]["counts"]
+          assert actual == expected, f"Komust example counts: expected {expected}, got {actual}"
+          PY
+            GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}" scripts/qualification-central-bundle
+            ./gradlew verifyQualificationManifest "-PqualificationRepository=$repository"
+            ./gradlew -p qualification/distribution --warning-mode fail qualifyDistributionSbom \
+              "-PkomustCandidateRepository=$PWD/$repository" \
+              "-PkomustQualificationManifest=$PWD/build/qualification/qualification-manifest.json" \
+              "-PkomustSbomOutput=$PWD/build/qualification/distribution-sbom.json"
+          fi
+          {
+            printf 'version=%s\n' "$version"
+            printf 'group=%s\n' "$group"
+            printf 'plugin-id=%s\n' "$plugin_id"
+            printf 'repository=%s\n' "$repository"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qualification-${{ github.run_attempt }}-repository
+          path: ${{ steps.stage.outputs.repository }}
+          if-no-files-found: error
+      - if: steps.stage.outputs.repository == 'build/qualification-repository'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification-${{ github.run_attempt }}-stage
+          path: |
+            build/qualification/qualification-manifest.json
+            build/qualification/distribution-sbom.json
+            build/release/notes.md
+            build/nmcp/zip/aggregation.zip
+            build/nmcp/qualification-public-key.asc
+            build/nmcp/verification.txt
+            komust-example/build/komust/report.json
+          if-no-files-found: error
+
+  consumer:
+    name: Gradle ${{ matrix.gradle }} · JDK ${{ matrix.java }} · Kotlin ${{ matrix.kotlin }}
+    needs: stage
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        gradle: ["8.14.8", "9.9.3"]
+        kotlin: ["2.4.21", "2.5.0"]
+        java: ["24"]
+        target: ["24"]
+        include:
+          # Kotlin 2.4.21 can run on a Gradle daemon with JDK 27, with a JDK 24 toolchain.
+          - gradle: "9.9.3"
+            kotlin: "2.4.21"
+            java: "27"
+            target: "24"
+          - gradle: "9.9.3"
+            kotlin: "2.5.0"
+            java: "27"
+            target: "27"
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.target != matrix.java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.target }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ matrix.gradle }}
+          cache-disabled: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: qualification-${{ github.run_attempt }}-repository
+          path: build/consumer-repository
+      - name: Resolve plugin and verify mutation reports
+        env:
+          KOMUST_CANDIDATE_VERSION: ${{ needs.stage.outputs.version }}
+          KOMUST_CANDIDATE_GROUP: ${{ needs.stage.outputs.group }}
+          KOMUST_CANDIDATE_PLUGIN_ID: ${{ needs.stage.outputs.plugin-id }}
+          KOMUST_CONSUMER_KOTLIN: ${{ matrix.kotlin }}
+          KOMUST_CONSUMER_TARGET: ${{ matrix.target }}
+        run: |
+          consumer_home="$RUNNER_TEMP/komust-consumer-gradle"
+          mkdir -p "$consumer_home"
+          if [[ -n "${JAVA_HOME_24_X64:-}" ]]; then
+            printf 'org.gradle.java.installations.paths=%s\n' "$JAVA_HOME_24_X64" > "$consumer_home/gradle.properties"
+          fi
+          gradle -p qualification/isolated-consumer --gradle-user-home "$consumer_home" \
+            --no-daemon --stacktrace --warning-mode fail \
+            "-PkomustCandidateRepository=$PWD/build/consumer-repository" \
+            "-PkomustCandidateVersion=$KOMUST_CANDIDATE_VERSION" \
+            "-PkomustCandidateGroup=$KOMUST_CANDIDATE_GROUP" \
+            "-PkomustCandidatePluginId=$KOMUST_CANDIDATE_PLUGIN_ID" \
+            "-PkomustSchemaDirectory=$PWD/schema" \
+            "-PkomustConsumerKotlin=$KOMUST_CONSUMER_KOTLIN" \
+            "-PkomustConsumerJava=$KOMUST_CONSUMER_TARGET" \
+            clean test verifyCandidateResolution mutationTest --all verifyKomustReports
+      - if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification-${{ github.run_attempt }}-gradle-${{ matrix.gradle }}-jdk-${{ matrix.java }}-kotlin-${{ matrix.kotlin }}
+          path: qualification/isolated-consumer/build/komust/*.json
+          if-no-files-found: error
+
+  qualify:
+    if: needs.stage.outputs.repository == 'build/qualification-repository'
+    needs: [stage, consumer]
+    runs-on: ubuntu-latest
+    environment: release-qualification
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qualification-${{ github.run_attempt }}-*
+          path: release-evidence
+      - name: Require evidence from this complete attempt
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          VERSION: ${{ needs.stage.outputs.version }}
+        run: |
+          cd release-evidence
+          test -d "qualification-$ATTEMPT-repository"
+          shopt -s globstar nullglob
+          manifest=("qualification-$ATTEMPT-stage"/**/qualification-manifest.json)
+          test "${#manifest[@]}" -eq 1
+          jq -e --arg commit "$GITHUB_SHA" --arg version "$VERSION" \
+            '.candidateCommit == $commit and .candidateVersion == $version' "${manifest[0]}"
+          lanes=("qualification-$ATTEMPT-gradle-"*)
+          test "${#lanes[@]}" -eq 6
+          for lane in "${lanes[@]}"; do
+            jq -e --arg version "$VERSION" '.run.komustVersion == $version' "$lane/report.json"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qualified-release-${{ github.run_attempt }}
+          path: release-evidence
+          if-no-files-found: error

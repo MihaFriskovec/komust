@@ -13,3 +13,6 @@ build/
 
 # Kotlin
 .kotlin/
+
+# Python
+__pycache__/

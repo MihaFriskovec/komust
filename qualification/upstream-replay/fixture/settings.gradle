@@ -1,7 +1,7 @@
 pluginManagement {
     plugins {
         id 'org.jetbrains.kotlin.jvm' version System.getenv('KOMUST_QUALIFICATION_KOTLIN')
-        id 'io.komust' version '0.1.0-SNAPSHOT'
+        id 'io.komust' version System.getenv('KOMUST_QUALIFICATION_VERSION')
     }
     repositories {
         maven { url = uri(System.getenv('KOMUST_REPLAY_TEST_MAVEN')) }

@@ -1,4 +1,6 @@
+import com.gradle.publish.PublishTask
 import io.komust.conventions.PublicIdentity
+import java.nio.file.Files
 import org.gradle.plugin.compatibility.compatibility
 import org.gradle.plugin.devel.tasks.ValidatePlugins
 
@@ -94,8 +96,30 @@ tasks.withType<ValidatePlugins>().configureEach {
     failOnWarning.set(true)
 }
 
-tasks.named("publishPlugins") {
+val qualifiedPortalFiles = providers.gradleProperty("komustQualifiedPortalFiles")
+tasks.named<PublishTask>("publishPlugins") {
     dependsOn("validatePlugins", "validateReleaseAuthority")
+    doFirst {
+        val directory = qualifiedPortalFiles.orNull
+        if (directory == null && validateOnly.getOrElse(false)) return@doFirst
+        val qualified = directory?.let(::file)
+            ?: throw GradleException("Use the release command to publish qualified Plugin Portal files")
+        val publication = normalizedMavenPublication.get()
+        val prefix = "${publication.artifactId}-${publication.version}"
+        val artifacts = publication.allArtifacts.associateBy {
+            val classifier = it.classifier?.let { classifier -> "-$classifier" }.orEmpty()
+            "$prefix$classifier.${it.extension}"
+        }
+        val expected = qualified.list()?.toSet()
+        if (expected != artifacts.keys || artifacts.size != publication.allArtifacts.size) {
+            throw GradleException("Plugin Portal publication has a different file set from qualification")
+        }
+        artifacts.forEach { (name, artifact) ->
+            if (Files.mismatch(qualified.resolve(name).toPath(), artifact.file.toPath()) != -1L) {
+                throw GradleException("Plugin Portal artifact differs from qualification: $name")
+            }
+        }
+    }
 }
 
 // The functional (TestKit) smoke test publishes the four komust modules to a

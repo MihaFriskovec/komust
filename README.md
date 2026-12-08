@@ -2,6 +2,8 @@
 
 Kotlin-native mutation testing for fast, actionable test-quality feedback.
 
+[Source repository](https://github.com/MihaFriskovec/komust)
+
 komust operates at the **K2 compiler IR level**, not JVM bytecode. It weaves all
 mutants into a single compilation and switches them at runtime, so there is no
 recompilation per mutant. Its default scope is **modified files only** (git diff
@@ -46,7 +48,7 @@ pluginManagement {
 
 ```kotlin
 plugins {
-    kotlin("jvm") version "2.4.0"
+    kotlin("jvm") version "2.5.0"
     id("io.komust") version "0.1.0-SNAPSHOT"
 }
 ```
@@ -214,10 +216,20 @@ engine input contract.
 
 ## Requirements
 
-- Kotlin **2.4.0** (exact pin — the K2 compiler plugin API is unstable across versions)
-- JDK **21+**
-- Gradle **9.x**
-- JUnit Platform (JUnit 5) for test execution
+Apply the plugin to a Kotlin/JVM Gradle project whose tests use JUnit Platform.
+Komust requires a consumer JVM target of 21 or higher and uses the JVM running
+Gradle for the mutation engine.
+
+| Consumer Gradle | Gradle JVM | Kotlin Gradle plugin | Consumer toolchain |
+| --- | --- | --- | --- |
+| 8.14.8 or 9.9.3 | JDK 24 | 2.4.21 or 2.5.0 | JDK 24 |
+| 9.9.3 | JDK 27 | 2.4.21 | JDK 24 |
+| 9.9.3 | JDK 27 | 2.5.0 | JDK 27 |
+
+The [consumer qualification workflow](.github/workflows/qualify-consumer.yml)
+exercises these combinations using staged publications. See the
+[upstream replay checks](docs/kotlin-jvm-upstream-qualification.md) for coverage
+of real Kotlin source from Okio, Spring, and kotlinx.coroutines.
 
 ## License
 

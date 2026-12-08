@@ -1,0 +1,1038 @@
+#!/usr/bin/env python3
+"""Verify qualified Komust artifacts and record release progress locally."""
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+from http.client import HTTPException
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
+import zipfile
+
+from scripts import release_finalization
+
+
+ROOT = Path(__file__).resolve().parent
+REPOSITORY = "MihaFriskovec/komust"
+WORKFLOW = ".github/workflows/qualify-consumer.yml"
+ENVIRONMENT = "release-qualification"
+IDENTITIES = {
+    "preferred": ("io.komust", "io.komust"),
+    "github-fallback": ("io.github.mihafriskovec", "io.github.mihafriskovec.komust"),
+}
+CENTRAL = {"komust-compiler-plugin", "komust-engine", "komust-scope"}
+CENTRAL_REPOSITORY = "https://repo.maven.apache.org/maven2"
+PORTAL_REPOSITORY = "https://plugins.gradle.org/m2"
+PORTAL_HOSTS = {"plugins.gradle.org", "plugins-artifacts.gradle.org"}
+CHECKSUMS = {".md5": "md5", ".sha1": "sha1", ".sha256": "sha256", ".sha512": "sha512"}
+DERIVED = {".asc", *CHECKSUMS}
+LANES = {(gradle, java, kotlin)
+         for gradle, java in [("8.14.8", 24), ("9.9.3", 24), ("9.9.3", 27)]
+         for kotlin in ("2.4.21", "2.5.0")}
+STEPS = {
+    "Qualified Candidate": ("upload-central", "Central Uploaded"),
+    "Central Uploaded": ("validate-central", "Central Validated"),
+    "Central Validated": ("promote-central", "Central Publishing"),
+    "Central Publishing": ("verify-central", "Central Published"),
+    "Central Published": ("submit-portal", "Plugin Portal Submitted"),
+    "Plugin Portal Submitted": ("check-portal", "Plugin Portal Public"),
+    "Plugin Portal Public": ("verify-publication", "Publication Verified"),
+    "Publication Verified": ("prepare-release", "Finalizing"),
+    "Finalizing": ("finalize", "Dry-run complete"),
+}
+
+
+class ReleaseError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise ReleaseError(message)
+
+
+def command(*args):
+    result = subprocess.run(args, cwd=ROOT, capture_output=True, check=False)
+    require(result.returncode == 0, f"{args[0]} failed while reading release evidence")
+    return result.stdout
+
+
+def github(path):
+    return json.loads(command("gh", "api", "--hostname", "github.com", "--method", "GET",
+                              f"repos/{REPOSITORY}/{path}"))
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def checkout():
+    commit = command("git", "rev-parse", "HEAD").decode().strip()
+    require(not command("git", "status", "--porcelain=v1", "--untracked-files=all"),
+            "The release checkout must be clean")
+    properties = dict(
+        line.split("=", 1) for line in (ROOT / "gradle.properties").read_text().splitlines()
+        if line.startswith(("komustVersion=", "komustPublicIdentity="))
+    )
+    version = properties.get("komustVersion", "")
+    require(re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", version)
+            and "SNAPSHOT" not in version.upper(), "The release checkout must declare a fixed version")
+    require(properties.get("komustPublicIdentity") in IDENTITIES, "Unknown public identity")
+    group, plugin = IDENTITIES[properties["komustPublicIdentity"]]
+    return {"commit": commit, "version": version, "group": group, "pluginId": plugin}
+
+
+def files_under(directory):
+    require(directory.is_dir() and not directory.is_symlink(), "Evidence must be a directory")
+    result = {}
+    for path in directory.rglob("*"):
+        require(not path.is_symlink(), f"Evidence contains symlink {path.name}")
+        if path.is_file():
+            result[path.relative_to(directory).as_posix()] = digest(path)
+        else:
+            require(path.is_dir(), f"Unsupported file in evidence: {path.name}")
+    return result
+
+
+def inspect_evidence(directory, candidate, attempt):
+    hashes = files_under(directory)
+    prefix = f"qualification-{attempt}-"
+    stage = directory / (prefix + "stage")
+    repository = directory / (prefix + "repository")
+    require({p.name for p in directory.iterdir()} == {
+        prefix + "stage", prefix + "repository",
+        *(f"{prefix}gradle-{gradle}-jdk-{java}-kotlin-{kotlin}" for gradle, java, kotlin in LANES),
+    }, "Evidence must contain the repository, stage and six consumer lanes from one attempt")
+    manifest = json.loads((stage / "build/qualification/qualification-manifest.json").read_bytes())
+    version = candidate["version"]
+    require(manifest["schemaVersion"] == "1.0.0" and manifest["candidateVersion"] == version
+            and manifest["candidateCommit"] == candidate["commit"], "Manifest differs from the release checkout")
+    marker = f"{candidate['pluginId']}.gradle.plugin"
+    coordinates = {(candidate["pluginId"], marker),
+                   *((candidate["group"], name) for name in CENTRAL | {"komust-gradle-plugin"})}
+    expected = {}
+    central = {}
+    for record in manifest["coordinates"]:
+        coordinate = (record["group"], record["artifact"])
+        require(coordinate in coordinates and record["version"] == version, "Unexpected manifest coordinate")
+        coordinates.remove(coordinate)
+        group, artifact = coordinate
+        path = repository / group.replace(".", "/") / artifact / version
+        primary = f"{artifact}-{version}"
+        mandatory = {f"{primary}.pom"}
+        if artifact != marker:
+            mandatory.update(f"{primary}{suffix}" for suffix in (".jar", ".module", "-sources.jar", "-javadoc.jar"))
+        require({entry["name"] for entry in record["files"]} == mandatory, "Unexpected publication files")
+        for entry in record["files"]:
+            file = path / entry["name"]
+            relative = file.relative_to(directory).as_posix()
+            require(relative not in expected and hashes.get(relative) == entry["sha256"]
+                    and file.stat().st_size == entry["size"], f"Staged file differs from manifest: {relative}")
+            expected[relative] = entry["sha256"]
+            if artifact in CENTRAL:
+                central[file.relative_to(repository).as_posix()] = entry["sha256"]
+    require(not coordinates, "Manifest omits publication coordinates")
+    staged = {path for path in hashes if path.startswith(repository.name + "/")
+              and Path(path).suffix not in DERIVED and Path(path).name != "maven-metadata.xml"}
+    require(staged == set(expected), "Staged repository differs from the qualification manifest")
+
+    bundle = stage / "build/nmcp/zip/aggregation.zip"
+    with zipfile.ZipFile(bundle) as archive:
+        entries = [item.filename for item in archive.infolist() if not item.is_dir()]
+        require(len(entries) == len(set(entries)) and set(entries) ==
+                {path + suffix for path in central for suffix in DERIVED | {""}},
+                "Central bundle does not contain the expected signed publications")
+        for path, sha256 in central.items():
+            content = archive.read(path)
+            require(hashlib.sha256(content).hexdigest() == sha256,
+                    f"Central bundle differs from manifest: {path}")
+            require(archive.read(path + ".asc").strip(), f"Missing signature content: {path}")
+            for suffix, algorithm in CHECKSUMS.items():
+                checksum = hashlib.new(algorithm, content, usedforsecurity=False).hexdigest()
+                require(archive.read(path + suffix).strip().lower() == checksum.encode("ascii"),
+                        f"Invalid Central checksum: {path}{suffix}")
+
+    sbom = json.loads((stage / "build/qualification/distribution-sbom.json").read_bytes())
+    root = sbom["metadata"]["component"]
+    require(sbom["bomFormat"] == "CycloneDX" and sbom["specVersion"] == "1.7"
+            and root["version"] == version and {
+                "name": "io.komust:release:commit", "value": candidate["commit"],
+            } in root["properties"], "SBOM differs from the release checkout")
+    for gradle, java, kotlin in LANES:
+        lane = directory / f"{prefix}gradle-{gradle}-jdk-{java}-kotlin-{kotlin}"
+        report = json.loads((lane / "report.json").read_bytes())
+        require(report["run"]["komustVersion"] == version, f"Wrong consumer version in {lane.name}")
+    require((stage / "build/release/notes.md").is_file(), "Missing qualified release notes")
+    return hashes
+
+
+def require_no_dry_run_credentials():
+    known = {
+        "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "MAVEN_CENTRAL_USERNAME", "MAVEN_CENTRAL_PASSWORD", "GRADLE_PUBLISH_KEY",
+        "GRADLE_PUBLISH_SECRET", "KOMUST_QUALIFICATION_SIGNING_KEY",
+        "KOMUST_QUALIFICATION_SIGNING_PASSWORD", "SIGNING_KEY", "SIGNING_PASSWORD",
+        "KOMUST_CENTRAL_SIGNING_KEY", "KOMUST_CENTRAL_SIGNING_PASSWORD",
+    }
+    for name, value in os.environ.items():
+        gradle_option = name.startswith("ORG_GRADLE_PROJECT_") or name in {
+            "GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
+        }
+        require(name not in known and not (gradle_option and re.search(
+            r"gradle[.\-_]?publish|signing|maven[.\-_]?central", name + "=" + value, re.I)),
+            "Dry run refuses release credentials in the environment")
+
+
+def download_evidence(run, attempt, candidate, destination):
+    run_path = f"actions/runs/{run}"
+    record = github(f"{run_path}/attempts/{attempt}")
+    require(record["id"] == run and record["run_attempt"] == attempt and record["event"] == "workflow_dispatch"
+            and record["path"] == WORKFLOW and record["head_sha"] == candidate["commit"]
+            and record["conclusion"] == "success", "GitHub run attempt does not qualify this checkout")
+    approvals = github(f"{run_path}/approvals")
+    require(any(review["state"] == "approved" and any(
+        item["name"] == ENVIRONMENT for item in review["environments"]) for review in approvals),
+        "The run has no recorded release qualification approval")
+    artifact_name = f"qualified-release-{attempt}"
+    artifacts = github(f"{run_path}/artifacts?name={artifact_name}")["artifacts"]
+    require(len(artifacts) == 1 and not artifacts[0]["expired"], "Missing current qualification artifact")
+    artifact = artifacts[0]
+    payload = command("gh", "api", "--hostname", "github.com", "--method", "GET",
+                      f"repos/{REPOSITORY}/actions/artifacts/{artifact['id']}/zip")
+    require(artifact["digest"] == "sha256:" + hashlib.sha256(payload).hexdigest(),
+            "Downloaded archive differs from GitHub's artifact digest")
+    archive_file = destination.parent / "qualification.zip"
+    archive_file.write_bytes(payload)
+    with zipfile.ZipFile(archive_file) as archive:
+        seen = set()
+        for item in archive.infolist():
+            path = PurePosixPath(item.filename)
+            require(path.parts and not path.is_absolute() and ".." not in path.parts
+                    and "\\" not in item.filename and path not in seen
+                    and not stat.S_ISLNK(item.external_attr >> 16), "Unsafe path in qualification artifact")
+            seen.add(path)
+        archive.extractall(destination)
+    return {"run": run, "attempt": attempt, "artifact": artifact["id"], "digest": artifact["digest"]}
+
+
+def save_checkpoint(path, state, *, replace=os.replace):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(state, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def transition(state, action, pending=False):
+    require(state["mode"] == "dry-run", "Registry transitions require the live release adapters")
+    step = STEPS.get(state["state"])
+    require(step and action == step[0], f"Cannot perform {action} from {state['state']}")
+    require(not pending or action in {"validate-central", "verify-central", "check-portal"}, "This step cannot be pending")
+    next_state = {**state, "state": state["state"] if pending else step[1],
+                  "revision": state["revision"] + 1, "lastAction": action, "pending": pending}
+    if action == "upload-central":
+        next_state["centralDeployment"] = "simulated-central"
+    elif action == "verify-central" and not pending:
+        next_state["versionConsumed"] = True
+    elif action == "submit-portal":
+        next_state["portalSubmission"] = "simulated-portal"
+    return next_state
+
+
+def tool_environment():
+    return {key: os.environ[key] for key in ("PATH", "HOME", "JAVA_HOME", "LANG", "LC_ALL", "TMPDIR")
+            if key in os.environ}
+
+
+def signing_fingerprint(gpg, certificate):
+    armored = certificate.read_bytes().strip()
+    require(armored.startswith(b"-----BEGIN PGP PUBLIC KEY BLOCK-----")
+            and armored.endswith(b"-----END PGP PUBLIC KEY BLOCK-----")
+            and b"PRIVATE KEY BLOCK" not in armored, "Provide one ASCII-armored public certificate")
+    records = [line.split(":") for line in gpg("--with-colons", "--show-keys", certificate).decode().splitlines()]
+    primary = [i for i, record in enumerate(records) if record[0] == "pub"]
+    require(len(primary) == 1, "Expected exactly one OpenPGP certificate")
+    fingerprint = next((record[9] for record in records[primary[0] + 1:] if record[0] == "fpr"), "")
+    require(re.fullmatch(r"[A-F0-9]{40,64}", fingerprint), "Missing OpenPGP fingerprint")
+    return fingerprint
+
+
+def prepare_central(state, state_dir, public_key):
+    require(state["mode"] == "live" and state["state"] == "Qualified Candidate"
+            and "centralBundle" not in state, "Central preparation requires a live qualified candidate")
+    secret = os.environ.get("KOMUST_CENTRAL_SIGNING_KEY")
+    require(secret, "Provide KOMUST_CENTRAL_SIGNING_KEY for Central preparation")
+    evidence = state_dir / state["evidence"]
+    stage = evidence / f"qualification-{state['origin']['attempt']}-stage" / "build/nmcp"
+    qualification_bundle = stage / "zip/aggregation.zip"
+    contents = qualification_bundle.read_bytes()
+    require(hashlib.sha256(contents).hexdigest() == state["hashes"][qualification_bundle.relative_to(evidence).as_posix()],
+            "Qualified Central bundle changed")
+
+    with tempfile.TemporaryDirectory(dir=state_dir, prefix="central-") as directory:
+        scratch = Path(directory)
+        keyring = scratch / "gpg"
+        keyring.mkdir(mode=0o700)
+
+        def gpg(*args):
+            result = subprocess.run(
+                ["gpg", "--no-options", "--batch", "--homedir", keyring, "--no-auto-key-retrieve", *args],
+                env=tool_environment(), capture_output=True, check=False,
+            )
+            require(result.returncode == 0, "OpenPGP verification of the Central bundle failed")
+            return result.stdout
+
+        fingerprint = signing_fingerprint(gpg, public_key)
+        require(fingerprint != signing_fingerprint(gpg, stage / "qualification-public-key.asc"),
+                "The production signing key must differ from the qualification key")
+        gpg("--import", public_key)
+        repository = scratch / "repository"
+        with zipfile.ZipFile(io.BytesIO(contents)) as qualified:
+            primary = sorted(item.filename for item in qualified.infolist()
+                             if not item.is_dir() and Path(item.filename).suffix not in DERIVED)
+            for name in primary:
+                # Import verified the archive's names against the fixed manifest coordinates.
+                destination = repository / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(qualified.read(name))
+
+            environment = {**tool_environment(), "KOMUST_CENTRAL_SIGNING_KEY": secret,
+                           "KOMUST_CENTRAL_SIGNING_PASSWORD": os.environ.get("KOMUST_CENTRAL_SIGNING_PASSWORD", "")}
+            result = subprocess.run(
+                [ROOT / "gradlew", "-p", ROOT / "scripts/central-signing", "--gradle-user-home", scratch / "gradle",
+                 "--project-cache-dir", scratch / "project-cache", "--no-daemon", "--no-configuration-cache",
+                 "--no-build-cache", "--console=plain", "--warning-mode=fail",
+                 f"-PcandidateSigningDirectory={repository}", "signCandidate"],
+                cwd=scratch, env=environment, capture_output=True, check=False,
+            )
+            require(result.returncode == 0, "Gradle could not sign the candidate with the supplied OpenPGP key")
+            bundle = scratch / "central.zip"
+            with zipfile.ZipFile(bundle, "x", compression=zipfile.ZIP_DEFLATED) as signed:
+                for name in primary:
+                    file = repository / name
+                    content = file.read_bytes()
+                    require(content == qualified.read(name), f"Signing changed the qualified file: {name}")
+                    signature = file.with_name(file.name + ".asc")
+                    gpg("--verify", signature, file)
+                    signed.writestr(name, content)
+                    signed.writestr(name + ".asc", signature.read_bytes())
+                    for suffix, algorithm in CHECKSUMS.items():
+                        signed.writestr(name + suffix, hashlib.new(algorithm, content, usedforsecurity=False).hexdigest())
+
+        sha256 = digest(bundle)
+        filename = f"central-{state['candidate']['version']}-{sha256}.zip"
+        with bundle.open("rb") as stream:
+            os.fsync(stream.fileno())
+        os.replace(bundle, state_dir / filename)
+    return {**state, "centralBundle": {"file": filename, "sha256": sha256, "fingerprint": fingerprint},
+            "lastAction": "prepare-central", "revision": state["revision"] + 1}
+
+
+def central_transport():
+    credentials = {name: os.environ.get(name) for name in ("MAVEN_CENTRAL_USERNAME", "MAVEN_CENTRAL_PASSWORD")}
+    require(all(credentials.values()), "Provide both Maven Central token fields")
+    project = ROOT / "scripts/central-transport"
+    build = subprocess.run(
+        [ROOT / "gradlew", "-p", project, "--no-daemon", "--no-configuration-cache",
+         "--console=plain", "--warning-mode=fail", "installDist"],
+        cwd=ROOT, env=tool_environment(), capture_output=True, check=False,
+    )
+    require(build.returncode == 0, "Could not build the pinned JReleaser Central transport")
+    executable = project / "build/install/komust-central-transport/bin/komust-central-transport"
+
+    def request(action, *arguments):
+        response = subprocess.run(
+            [executable, action, *arguments], cwd=ROOT, env={**tool_environment(), **credentials},
+            capture_output=True, check=False,
+        )
+        require(response.returncode == 0, "Central returned no usable response. Check the deployment in Central Portal")
+        return json.loads(response.stdout)
+
+    return request
+
+
+def valid_deployment(deployment):
+    return isinstance(deployment, str) and re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", deployment)
+
+
+def check_deployment_identity(state, deployment, response):
+    require(response["deploymentId"] == deployment
+            and response["deploymentName"] == state["centralBundle"]["file"],
+            "Central status belongs to a different deployment or bundle")
+    status = response["deploymentState"]
+    if status in {"VALIDATED", "PUBLISHING", "PUBLISHED"}:
+        candidate = state["candidate"]
+        expected = {f"pkg:maven/{candidate['group']}/{artifact}@{candidate['version']}" for artifact in CENTRAL}
+        require(set(response["purls"]) == expected, "Central validated a different set of publications")
+    return status
+
+
+def central_status(state, deployment, response):
+    status = check_deployment_identity(state, deployment, response)
+    stages = {"PENDING": "Central Uploaded", "VALIDATING": "Central Uploaded",
+              "VALIDATED": "Central Validated", "FAILED": "Central Validation Failed"}
+    require(status in stages, "Unexpected Central state during private validation")
+    return {**state, "state": stages[status], "centralDeployment": deployment, "centralStatus": status,
+            "centralUploadPending": False, "pending": status in {"PENDING", "VALIDATING"}}
+
+
+def promote_central(state, checkpoint, confirmation):
+    require(state["state"] == "Central Validated" and not state.get("centralAbortPending")
+            and not state.get("centralPromotionPending") and not state.get("versionConsumed"),
+            "Promotion requires a validated deployment with no unresolved writes")
+    deployment = state["centralDeployment"]
+    candidate = state["candidate"]
+    require(valid_deployment(deployment) and confirmation == f"{candidate['version']} {deployment}",
+            "Confirm the candidate version and deployment ID before promoting it")
+    require(state.get("portalValidated") == portal_identity(candidate),
+            "Validate the candidate with the Plugin Portal before making the Central release public")
+    require_unpublished_central(state, checkpoint)
+    request = central_transport()
+    status = check_deployment_identity(state, deployment, request("status", deployment))
+    require(status == "VALIDATED", "Central no longer reports a validated deployment")
+    bundle = checkpoint.parent / state["centralBundle"]["file"]
+    require(request("verify-private", deployment, bundle) == {"verified": len(CENTRAL) * 5},
+            "Central did not serve every qualified private publication file")
+    started = {**state, "centralPromotionPending": True, "pending": True,
+               "lastAction": "promote-central", "revision": state["revision"] + 1}
+    save_checkpoint(checkpoint, started)
+    print(f"{candidate['version']} ({candidate['commit']}) promoting deployment {deployment}", flush=True)
+    require(request("promote", deployment) == {"publishing": True}, "Central promotion outcome is ambiguous")
+    return {**started, "state": "Central Publishing", "centralPromotionPending": False}
+
+
+def reconcile_promotion(state):
+    require(state["state"] == "Central Validated" and state.get("centralPromotionPending"),
+            "No ambiguous Central promotion to reconcile")
+    deployment = state["centralDeployment"]
+    status = check_deployment_identity(state, deployment, central_transport()("status", deployment))
+    updated = {**state, "centralStatus": status,
+               "revision": state["revision"] + 1, "lastAction": "reconcile-promotion"}
+    if status in {"PUBLISHING", "PUBLISHED"}:
+        return {**updated, "state": "Central Publishing", "centralPromotionPending": False}
+    if status == "FAILED":
+        return {**updated, "state": "Central Promotion Failed", "centralPromotionPending": False, "pending": False}
+    # VALIDATED does not prove that the asynchronous publish request was never accepted.
+    return updated
+
+
+def central_primary(archive):
+    return sorted(item.filename for item in archive.infolist()
+                  if not item.is_dir() and Path(item.filename).suffix not in DERIVED)
+
+
+def require_unpublished_central(state, checkpoint):
+    bundle = checkpoint.parent / state["centralBundle"]["file"]
+    with zipfile.ZipFile(bundle) as archive:
+        for path in central_primary(archive):
+            url = f"{CENTRAL_REPOSITORY}/{path}"
+            try:
+                with urlopen(Request(url, method="HEAD"), timeout=20) as response:
+                    require(response.geturl() == url and response.status == 200, "Unexpected Maven Central response")
+            except HTTPError as failure:
+                failure.close()
+                if failure.code == 404:
+                    continue
+                raise ReleaseError("Could not establish that the candidate version is unpublished") from failure
+            except (URLError, OSError, HTTPException) as failure:
+                raise ReleaseError("Could not establish that the candidate version is unpublished") from failure
+            save_checkpoint(checkpoint, {**state, "versionConsumed": True, "state": "Version already public",
+                                         "centralFirstPublicUrl": url, "pending": False,
+                                         "revision": state["revision"] + 1, "lastAction": "check-central-version"})
+            raise ReleaseError(f"A file at the candidate version is already public: {url}")
+
+
+def verify_public_central(state, checkpoint):
+    require(state["state"] in {"Central Publishing", "Central Promotion Failed"}
+            and not state.get("centralPromotionPending"),
+            "Public verification requires a recorded Central promotion outcome")
+    bundle = checkpoint.parent / state["centralBundle"]["file"]
+    observed = {}
+    updated = {**state, "revision": state["revision"] + 1, "lastAction": "verify-central"}
+    with zipfile.ZipFile(bundle) as archive:
+        for path in central_primary(archive):
+            url = f"{CENTRAL_REPOSITORY}/{path}"
+            try:
+                with urlopen(url, timeout=20) as body:
+                    require(body.geturl() == url and body.status == 200, "Unexpected Maven Central response")
+                    if not updated.get("versionConsumed"):
+                        updated["versionConsumed"] = True
+                        updated["centralFirstPublicUrl"] = url
+                        save_checkpoint(checkpoint, updated)
+                    actual = hashlib.sha256(body.read()).hexdigest()
+            except HTTPError as failure:
+                failure.close()
+                observed[path] = {"url": url, "status": "missing" if failure.code == 404 else "unavailable"}
+                continue
+            except (URLError, OSError, HTTPException):
+                observed[path] = {"url": url, "status": "unavailable"}
+                continue
+            expected = hashlib.sha256(archive.read(path)).hexdigest()
+            observed[path] = {"url": url, "sha256": actual, "status": "verified" if actual == expected else "mismatch"}
+    results = {file["status"] for file in observed.values()}
+    if "mismatch" in results or (state["state"] == "Central Promotion Failed" and updated.get("versionConsumed")):
+        return {**updated, "centralPublicFiles": observed, "state": "Incomplete publication", "pending": False}
+    if results == {"verified"}:
+        return {**updated, "centralPublicFiles": observed, "state": "Central Published", "pending": False}
+    return {**updated, "centralPublicFiles": observed, "pending": state["state"] == "Central Publishing"}
+
+
+def portal_identity(candidate):
+    return f"{candidate['pluginId']}:{candidate['version']}"
+
+
+def portal_paths(candidate):
+    plugin, version, group = (candidate[field] for field in ("pluginId", "version", "group"))
+    marker = f"{plugin}.gradle.plugin"
+    adapter = "komust-gradle-plugin"
+    return (f"{plugin.replace('.', '/')}/{marker}/{version}/{marker}-{version}.pom",
+            f"{group.replace('.', '/')}/{adapter}/{version}")
+
+
+def verify_marker(content, candidate):
+    pom = ET.fromstring(content)
+    namespace = {"": "http://maven.apache.org/POM/4.0.0"}
+    fields = ("groupId", "artifactId", "version")
+    coordinate = tuple(pom.findtext(name, namespaces=namespace) for name in fields)
+    plugin, version = candidate["pluginId"], candidate["version"]
+    dependencies = pom.findall("dependencies/dependency", namespace)
+    graph = [tuple(dep.findtext(name, namespaces=namespace) for name in fields) for dep in dependencies]
+    require(pom.tag == "{http://maven.apache.org/POM/4.0.0}project"
+            and coordinate == (plugin, f"{plugin}.gradle.plugin", version)
+            and pom.findtext("packaging", namespaces=namespace) == "pom"
+            and graph == [(candidate["group"], "komust-gradle-plugin", version)]
+            and sorted(child.tag.split("}")[-1] for child in dependencies[0]) == sorted(fields)
+            and all(pom.find(name, namespace) is None for name in ("parent", "profiles", "dependencyManagement")),
+            "Plugin Portal marker does not reference the qualified implementation")
+
+
+def qualified_portal(state, state_dir):
+    repository = f"qualification-{state['origin']['attempt']}-repository"
+    marker, adapter = portal_paths(state["candidate"])
+    root = state_dir / state["evidence"] / repository
+    verify_marker((root / marker).read_bytes(), state["candidate"])
+    prefix = f"{repository}/{adapter}/"
+    files = {path.removeprefix(prefix): sha256 for path, sha256 in state["hashes"].items()
+             if path.startswith(prefix) and Path(path).suffix not in DERIVED}
+    require(len(files) == 5, "Plugin Portal implementation is missing qualified files")
+    return root / adapter, files
+
+
+def portal_transport(qualified, files, state_dir):
+    names = ("GRADLE_PUBLISH_KEY", "GRADLE_PUBLISH_SECRET")
+    credentials = {name: os.environ.get(name) for name in names}
+    require(all(credentials.values()), "Provide both Plugin Portal publishing credentials")
+
+    def request(validate):
+        # A fresh user home also excludes user init scripts and Gradle credential fallbacks.
+        with tempfile.TemporaryDirectory(dir=state_dir) as scratch:
+            isolated = Path(scratch)
+            artifacts = isolated / "qualified"
+            artifacts.mkdir()
+            for name, sha256 in files.items():
+                staged = artifacts / name
+                shutil.copyfile(qualified / name, staged)
+                require(digest(staged) == sha256, f"Qualified Plugin Portal file changed: {name}")
+            args = [ROOT / "gradlew", "--gradle-user-home", isolated / "home",
+                    "--project-cache-dir", isolated / "project", "--no-daemon",
+                    "--no-configuration-cache", "--no-build-cache", "--console=plain",
+                    "--warning-mode=fail", f"-PkomustQualifiedPortalFiles={artifacts}",
+                    ":komust-gradle-plugin:publishPlugins"]
+            if validate:
+                args.append("--validate-only")
+            return subprocess.run(
+                args, cwd=ROOT, capture_output=True, check=False,
+                env={**tool_environment(), **credentials, "JAVA_TOOL_OPTIONS": "-Dsun.net.http.retryPost=false"},
+            ).returncode == 0
+
+    return request
+
+
+def validate_portal(state, checkpoint):
+    require(state["state"] in {"Qualified Candidate", "Central Uploaded", "Central Validated", "Central Published"}
+            and not state.get("portalSubmission"), "Validate the candidate before submitting to the Plugin Portal")
+    qualified, files = qualified_portal(state, checkpoint.parent)
+    require(portal_transport(qualified, files, checkpoint.parent)(True),
+            "Plugin Portal validation failed. Check publishing credentials, metadata and qualified files")
+    return {**state, "portalValidated": portal_identity(state["candidate"]),
+            "lastAction": "validate-portal", "revision": state["revision"] + 1}
+
+
+def submit_portal(state, checkpoint, confirmation):
+    require(state["state"] == "Central Published" and state.get("versionConsumed")
+            and not state.get("portalSubmission"), "Plugin Portal submission requires verified public Central files")
+    identity = portal_identity(state["candidate"])
+    require(state.get("portalValidated") == identity, "Validate this candidate with the Plugin Portal first")
+    require(confirmation == identity, "Confirm the exact Plugin Portal ID and version")
+    marker, _ = portal_paths(state["candidate"])
+    result, _ = read_portal_file(marker)
+    require(result.get("status") == "missing", "Could not establish that the Plugin Portal marker is unpublished")
+    qualified, files = qualified_portal(state, checkpoint.parent)
+    request = portal_transport(qualified, files, checkpoint.parent)
+    # Gradle Publish uses several requests. A failure can leave a submission in progress.
+    started = {**state, "state": "Plugin Portal Submitted", "portalSubmission": identity,
+               "portalOutcome": "ambiguous", "pending": True, "lastAction": "submit-portal",
+               "revision": state["revision"] + 1}
+    print(f"{identity} ({state['candidate']['commit']}) submitting to the Plugin Portal", flush=True)
+    save_checkpoint(checkpoint, started)
+    require(request(False), "Plugin Portal submission outcome is ambiguous. Use check-portal to reconcile")
+    return {**started, "portalOutcome": "accepted"}
+
+
+def read_portal_file(path):
+    return read_public_file(path, portal=True)
+
+
+def read_public_file(path, *, portal):
+    base = PORTAL_REPOSITORY if portal else CENTRAL_REPOSITORY
+    url = f"{base}/{path}"
+    try:
+        with urlopen(url, timeout=20) as body:
+            location = body.geturl()
+            address = urlsplit(location)
+            origin_matches = (address.scheme == "https" and address.netloc in PORTAL_HOSTS) if portal else location == url
+            observed = {"url": url, "resolvedUrl": location}
+            if body.status != 200 or not origin_matches:
+                return {**observed, "status": "mismatch"}, None
+            return observed, body.read()
+    except HTTPError as failure:
+        failure.close()
+        if failure.code == 404:
+            status = "missing"
+        elif failure.code in {408, 429, 500, 502, 503, 504}:
+            status = "unavailable"
+        else:
+            status = "mismatch"
+        return {"url": url, "status": status, "httpStatus": failure.code}, None
+    except (URLError, OSError, HTTPException):
+        return {"url": url, "status": "unavailable"}, None
+
+
+def check_portal(state, checkpoint):
+    require(state["state"] == "Plugin Portal Submitted", "No Plugin Portal submission to check")
+    _, files = qualified_portal(state, checkpoint.parent)
+    marker, adapter = portal_paths(state["candidate"])
+    expected = {f"{adapter}/{name}": sha256 for name, sha256 in files.items()}
+    observations = {}
+    for path in [marker, *sorted(expected)]:
+        result, content = read_portal_file(path)
+        if content is not None:
+            actual = hashlib.sha256(content).hexdigest()
+            try:
+                if path == marker:
+                    verify_marker(content, state["candidate"])
+                else:
+                    require(actual == expected[path], "Plugin Portal implementation hash mismatch")
+            except (ReleaseError, ET.ParseError):
+                result.update(sha256=actual, status="mismatch")
+            else:
+                result.update(sha256=actual, status="verified")
+        observations[path] = result
+    results = {file["status"] for file in observations.values()}
+    stage = "Plugin Portal Submitted"
+    if "mismatch" in results:
+        stage = "Incomplete publication"
+    elif results == {"verified"}:
+        stage = "Plugin Portal Public"
+    outcome = {"Plugin Portal Public": "public", "Incomplete publication": "public mismatch"}.get(
+        stage, state["portalOutcome"])
+    return {**state, "state": stage, "portalPublicFiles": observations, "portalOutcome": outcome,
+            "pending": stage == state["state"],
+            "lastAction": "check-portal", "revision": state["revision"] + 1}
+
+
+def reject_portal(state, checkpoint, confirmation, notice):
+    require(state["state"] == "Plugin Portal Submitted" and state.get("versionConsumed"),
+            "No pending Plugin Portal submission to reject")
+    identity = state["portalSubmission"]
+    require(confirmation == identity, "Confirm the exact rejected Plugin Portal ID and version")
+    candidate = state["candidate"]
+    content = notice.read_bytes()
+    identifiers = (candidate["pluginId"], candidate["version"])
+    require(all(re.search(rb"(?<![A-Za-z0-9_.-])" + re.escape(identifier.encode()) + rb"(?![A-Za-z0-9_.-])",
+                          content) for identifier in identifiers),
+            "Provide the Portal's definitive rejection notice identifying this plugin and version")
+    observed = check_portal(state, checkpoint)
+    require(observed["state"] != "Plugin Portal Public", "The Plugin Portal has made the candidate public")
+    return {**observed, "state": "Incomplete publication", "pending": False,
+            "portalOutcome": "rejection recorded by custodian", "portalRejectionSha256": hashlib.sha256(content).hexdigest(),
+            "lastAction": "record-portal-rejection"}
+
+
+def verify_registry_file(path, expected, *, portal, signature, verify_signature):
+    observed, content = read_public_file(path, portal=portal)
+    if content is None:
+        return observed
+    actual = hashlib.sha256(content).hexdigest()
+    observed.update(sha256=actual, expectedSha256=expected, size=len(content))
+    if actual != expected:
+        return {**observed, "status": "mismatch"}
+    checksums = {}
+    for suffix, algorithm in CHECKSUMS.items():
+        check, served = read_public_file(path + suffix, portal=portal)
+        if served is not None:
+            checksum = hashlib.new(algorithm, content, usedforsecurity=False).hexdigest()
+            check.update(status="verified" if served.strip().lower() == checksum.encode("ascii") else "mismatch")
+        elif check["status"] == "missing" and algorithm in {"sha256", "sha512"}:
+            check["status"] = "not published"
+        checksums[algorithm] = check
+    signed, served = read_public_file(path + ".asc", portal=portal)
+    if portal and signed.get("status") == "missing":
+        signed["status"] = "not published"
+    elif served is not None:
+        signed["sha256"] = hashlib.sha256(served).hexdigest()
+        signed["status"] = ("verified" if served == signature and verify_signature(content, served) else "mismatch")
+    results = {item["status"] for item in [*checksums.values(), signed]}
+    status = "mismatch" if results & {"missing", "mismatch"} else (
+        "unavailable" if "unavailable" in results else "verified")
+    return {**observed, "status": status, "checksums": checksums, "signature": signed}
+
+
+def public_consumer_environment():
+    environment = tool_environment()
+    java = Path(environment["JAVA_HOME"]) / "bin/java" if "JAVA_HOME" in environment else "java"
+    result = subprocess.run([java, "-version"], env=environment, capture_output=True, check=False)
+    version = re.search(rb'^\w+ version "(24(?:[.+-][^"]*)?)"', result.stderr, re.MULTILINE)
+    require(result.returncode == 0 and version, "Run public verification with the qualified JDK 24")
+    return environment, version[1].decode()
+
+
+def consumer_test_results(directory):
+    try:
+        suites = [ET.parse(path).getroot() for path in sorted(directory.glob("TEST-*.xml"))]
+        return {field: sum(int(suite.get(field, "0")) for suite in suites)
+                for field in ("tests", "failures", "errors", "skipped")}
+    except (ET.ParseError, ValueError):
+        return {"tests": 0, "failures": 0, "errors": 1, "skipped": 0}
+
+
+def run_public_consumer(scratch, candidate, jars, environment, java_version):
+    project = scratch / "consumer"
+    shutil.copytree(ROOT / "qualification/isolated-consumer", project,
+                    ignore=shutil.ignore_patterns("build", ".gradle", ".kotlin"))
+    hashes = scratch / "candidate-jars.sha256"
+    hashes.write_text("".join(f"{name} {sha256}\n" for name, sha256 in sorted(jars.items())))
+    wrapper = (ROOT / "gradle/wrapper/gradle-wrapper.properties").read_text()
+    gradle = re.search(r"gradle-([\d.]+)-bin\.zip", wrapper)[1]
+    kotlin = "2.5.0"
+    args = [str(ROOT / "gradlew"), "-p", str(project), "--gradle-user-home", str(scratch / "gradle-home"),
+            "--no-daemon", "--no-build-cache", "--no-configuration-cache", "--console=plain", "--warning-mode=fail",
+            "-PkomustPublicVerification=true", f"-PkomustCandidateVersion={candidate['version']}",
+            f"-PkomustCandidateGroup={candidate['group']}", f"-PkomustCandidatePluginId={candidate['pluginId']}",
+            f"-PkomustSchemaDirectory={ROOT / 'schema'}", f"-PkomustConsumerKotlin={kotlin}", "-PkomustConsumerJava=24",
+            f"-PkomustCandidateJarHashes={hashes}", "test", "verifyCandidateResolution", "mutationTest", "--all",
+            "verifyKomustReports"]
+    result = subprocess.run(args, cwd=scratch, env=environment, capture_output=True, check=False)
+    log = result.stdout + result.stderr
+    ordinary = consumer_test_results(project / "build/test-results/test")
+    report_tests = consumer_test_results(project / "build/test-results/verifyKomustReports")
+    reports = files_under(project / "build/komust") if (project / "build/komust").is_dir() else {}
+    passed = (result.returncode == 0 and bool(reports) and b"> Task :verifyCandidateResolution" in result.stdout
+              and all(tests["tests"] > 0 and not any(tests[field] for field in ("failures", "errors", "skipped"))
+                      for tests in (ordinary, report_tests)))
+    http_failure = re.search(rb"Could not (?:GET|HEAD) '[^']+'\. Received status code (?:408|429|500|502|503|504)\b",
+                             log)
+    connection_failure = re.search(rb"java\.net\.(?:SocketTimeoutException|UnknownHostException|ConnectException):", log)
+    resolving = any(message in log for message in (b"Could not GET '", b"Could not HEAD '", b"org.gradle.wrapper.Install"))
+    transient = bool(http_failure or (connection_failure and resolving))
+    status = "verified" if passed else (
+        "unavailable" if result.returncode != 0 and transient
+        and not any(tests["failures"] or tests["errors"] for tests in (ordinary, report_tests)) else "mismatch")
+    invocation = [arg.replace(str(ROOT), "$CHECKOUT").replace(str(scratch), "$SCRATCH") for arg in args]
+    return {"status": status, "command": invocation, "gradle": gradle, "kotlin": kotlin, "java": java_version,
+            "os": platform.system(), "architecture": platform.machine(), "gradleUserHomeInitiallyEmpty": True,
+            "networkFailureObserved": transient,
+            "exitCode": result.returncode, "tests": ordinary, "reportTests": report_tests, "reportHashes": reports,
+            "candidateJars": jars, "logSha256": hashlib.sha256(log).hexdigest()}
+
+
+def verify_publication(state, checkpoint, public_key):
+    require(state["state"] == "Plugin Portal Public" and state.get("versionConsumed"),
+            "Publication verification requires public Central and Plugin Portal artifacts")
+    candidate = state["candidate"]
+    bundle = state["centralBundle"]
+    environment, java_version = public_consumer_environment()
+    with tempfile.TemporaryDirectory(dir=checkpoint.parent) as scratch_path:
+        scratch = Path(scratch_path)
+        keyring = scratch / "gpg"
+        keyring.mkdir(mode=0o700)
+
+        def gpg_result(*args):
+            return subprocess.run(["gpg", "--no-options", "--batch", "--homedir", keyring,
+                                   "--no-auto-key-retrieve", *args], env=environment, capture_output=True, check=False)
+
+        def gpg(*args):
+            result = gpg_result(*args)
+            require(result.returncode == 0, "Could not read the public Central signing certificate")
+            return result.stdout
+
+        def verify_signature(content, signature):
+            artifact = scratch / "signed-artifact"
+            proof = scratch / "signed-artifact.asc"
+            artifact.write_bytes(content)
+            proof.write_bytes(signature)
+            return gpg_result("--verify", proof, artifact).returncode == 0
+
+        require(signing_fingerprint(gpg, public_key) == bundle["fingerprint"],
+                "Use the public certificate recorded during Central signing")
+        gpg("--import", public_key)
+        marker, adapter = portal_paths(candidate)
+        _, files = qualified_portal(state, checkpoint.parent)
+        expected_portal = {f"{adapter}/{name}": sha256 for name, sha256 in sorted(files.items())}
+        expected_portal[marker] = state["portalPublicFiles"][marker]["sha256"]
+        with zipfile.ZipFile(checkpoint.parent / bundle["file"]) as central:
+            expected_central = {path: hashlib.sha256(central.read(path)).hexdigest() for path in central_primary(central)}
+            central_results = {path: verify_registry_file(path, sha256, portal=False,
+                                                           signature=central.read(path + ".asc"),
+                                                           verify_signature=verify_signature)
+                               for path, sha256 in expected_central.items()}
+        portal_results = {path: verify_registry_file(path, sha256, portal=True, signature=None,
+                                                      verify_signature=verify_signature)
+                          for path, sha256 in expected_portal.items()}
+        results = {item["status"] for item in [*central_results.values(), *portal_results.values()]}
+        consumer = {"status": "not run"}
+        if results == {"verified"}:
+            jars = {Path(path).name: sha256 for path, sha256 in (expected_central | expected_portal).items()
+                    if path.endswith(f"-{candidate['version']}.jar")}
+            consumer = run_public_consumer(scratch, candidate, jars, environment, java_version)
+            results = {consumer["status"]}
+
+    outcome = "failed" if results & {"mismatch", "missing"} else (
+        "pending" if "unavailable" in results else "passed")
+    report = {"schemaVersion": "1.0.0", "candidate": candidate,
+              "verifiedAt": datetime.now(timezone.utc).isoformat(), "verifier": "komust release",
+              "outcome": outcome, "qualification": state["origin"], "centralSigningFingerprint": bundle["fingerprint"],
+              "registries": {"mavenCentral": central_results, "gradlePluginPortal": portal_results}, "consumer": consumer}
+    directory = Path(tempfile.mkdtemp(prefix="verification-", dir=checkpoint.parent))
+    file = directory / "publication-verification.json"
+    save_checkpoint(file, report)
+    stage = {"failed": "Incomplete publication", "pending": "Plugin Portal Public",
+             "passed": "Publication Verified"}[outcome]
+    return {**state, "state": stage, "pending": outcome == "pending", "lastAction": "verify-publication",
+            "revision": state["revision"] + 1,
+            "publicationVerification": {"path": file.relative_to(checkpoint.parent).as_posix(), "sha256": digest(file)}}
+
+
+def advance_central(state, action, checkpoint, *, deployment=None, confirmation=None):
+    require(not state.get("centralAbortPending"), "Check the outcome of the pending abort in Central Portal")
+    require(not state.get("centralPromotionPending"), "Reconcile the pending Central promotion before a write")
+    if action == "upload-central":
+        require(state["state"] == "Qualified Candidate" and state.get("centralBundle")
+                and not state.get("centralUploadPending") and not state.get("versionConsumed"),
+                "Prepare an unpublished bundle first or reconcile the previous upload")
+        require_unpublished_central(state, checkpoint)
+        request = central_transport()
+        # Record the in-flight write before the request. An interrupted or ambiguous upload remains frozen.
+        started = {**state, "centralUploadPending": True, "pending": True,
+                   "lastAction": action, "revision": state["revision"] + 1}
+        save_checkpoint(checkpoint, started)
+        candidate = state["candidate"]
+        print(f"{candidate['version']} ({candidate['commit']}) uploading the prepared Central bundle", flush=True)
+        response = request("upload", checkpoint.parent / state["centralBundle"]["file"])
+        deployment = response.get("deploymentId")
+        require(valid_deployment(deployment), "Central upload is ambiguous. Reconcile the deployment before another write")
+        return {**started, "state": "Central Uploaded", "pending": False,
+                "centralDeployment": deployment, "centralUploadPending": False}
+    if action == "abort-central":
+        require(state["state"] in {"Central Validated", "Central Validation Failed"},
+                "Only a private validated or failed deployment can be dropped")
+        deployment = state["centralDeployment"]
+        candidate = state["candidate"]
+        require(valid_deployment(deployment) and confirmation == f"{candidate['version']} {deployment}",
+                "Confirm the candidate version and deployment ID before dropping it")
+        request = central_transport()
+        observed = central_status(state, deployment, request("status", deployment))
+        require(observed["state"] in {"Central Validated", "Central Validation Failed"},
+                "Central no longer reports a droppable deployment")
+        started = {**observed, "centralAbortPending": True, "pending": True,
+                   "lastAction": action, "revision": state["revision"] + 1}
+        save_checkpoint(checkpoint, started)
+        print(f"{candidate['version']} ({candidate['commit']}) dropping private deployment {deployment}", flush=True)
+        require(request("drop", deployment) == {"dropped": True}, "Central abort outcome is ambiguous")
+        return {**started, "state": "Central Aborted", "centralAbortPending": False, "pending": False}
+    if action == "reconcile-central":
+        require(state.get("centralUploadPending"), "No ambiguous Central upload to reconcile")
+    elif action == "validate-central":
+        require(state["state"] == "Central Uploaded" and not state.get("centralUploadPending"),
+                "Central validation requires a recorded upload")
+        deployment = state["centralDeployment"]
+    else:
+        raise ReleaseError("That live registry operation is unavailable")
+    require(valid_deployment(deployment), "Provide a Central deployment UUID")
+    response = central_transport()("status", deployment)
+    return {**central_status(state, deployment, response), "revision": state["revision"] + 1, "lastAction": action}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", required=True, type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    commands = parser.add_subparsers(dest="command", required=True)
+    start = commands.add_parser("import")
+    inputs = start.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--run", type=int)
+    inputs.add_argument("--evidence", type=Path)
+    start.add_argument("--attempt", required=True, type=int)
+    commands.add_parser("status")
+    prepare = commands.add_parser("prepare-central", help="Sign the qualified Central files locally")
+    prepare.add_argument("--public-key", required=True, type=Path)
+    reconcile = commands.add_parser("reconcile-central", help="Verify a deployment after an ambiguous Central upload")
+    reconcile.add_argument("--deployment", required=True)
+    abort = commands.add_parser("abort-central", help="Drop a private validated or rejected deployment")
+    abort.add_argument("--confirm", required=True)
+    promote = commands.add_parser("promote-central", help="Publish the privately verified deployment")
+    promote.add_argument("--confirm", required=True)
+    commands.add_parser("reconcile-promotion", help="Read the outcome of a pending Central promotion")
+    commands.add_parser("verify-central", help="Compare all Central files against the public repository")
+    commands.add_parser("validate-portal", help="Validate the exact Plugin Portal publication without uploading")
+    submit = commands.add_parser("submit-portal", help="Submit the validated candidate after Central is public")
+    submit.add_argument("--confirm", required=True)
+    commands.add_parser("check-portal", help="Check review and public propagation without submitting again")
+    reject = commands.add_parser("record-portal-rejection", help="Record a definitive Plugin Portal rejection")
+    reject.add_argument("--confirm", required=True)
+    reject.add_argument("--notice", required=True, type=Path)
+    verify = commands.add_parser("verify-publication", help="Verify both public registries and run the isolated consumer")
+    verify.add_argument("--public-key", required=True, type=Path)
+    commands.add_parser("prepare-release", help="Prepare notes and evidence for the final release review")
+    finalize = commands.add_parser("finalize", help="Perform the next reviewed GitHub write")
+    finalize.add_argument("--confirm", required=True)
+    commands.add_parser("reconcile-finalization", help="Check the outcome of the last GitHub write")
+    advance = commands.add_parser("advance")
+    advance.add_argument("action", choices=[action for action, _ in STEPS.values()])
+    advance.add_argument("--pending", action="store_true", help="Simulate review or propagation in progress")
+    args = parser.parse_args()
+    require(not args.dry_run or args.command != "import" or args.evidence,
+            "Dry run imports a local rehearsal directory")
+    require(args.dry_run or args.command != "import" or args.run,
+            "Live import requires the GitHub qualification run")
+    if args.dry_run:
+        require_no_dry_run_credentials()
+    candidate = checkout()
+    state_dir = args.state_dir.resolve()
+    require(not state_dir.is_relative_to(ROOT), "Store release evidence outside the release checkout")
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = state_dir / "checkpoint.json"
+    mode = "dry-run" if args.dry_run else "live"
+    with (state_dir / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.command == "import":
+            require(args.attempt > 0 and (args.run is None or args.run > 0), "Run and attempt must be positive")
+            require(not path.exists(), "A release checkpoint already exists")
+            with tempfile.TemporaryDirectory(dir=state_dir) as scratch:
+                download = Path(scratch) / "evidence"
+                if args.run:
+                    origin = download_evidence(args.run, args.attempt, candidate, download)
+                    source = download
+                else:
+                    origin = {"attempt": args.attempt}
+                    source = args.evidence.resolve()
+                hashes = inspect_evidence(source, candidate, args.attempt)
+                if source != download:
+                    shutil.copytree(source, download)
+                    require(files_under(download) == hashes, "Evidence changed during import")
+                evidence = state_dir / f"evidence-{Path(scratch).name}"
+                download.rename(evidence)
+                state = {"schemaVersion": 1, "candidate": candidate, "mode": mode, "revision": 1,
+                         "state": "Qualified Candidate", "lastAction": "import", "origin": origin,
+                         "evidence": evidence.name, "hashes": hashes}
+        else:
+            require(path.is_file(), "No release checkpoint")
+            state = json.loads(path.read_bytes())
+            require(state["schemaVersion"] == 1 and state["mode"] == mode and state["candidate"] == candidate,
+                    "Checkpoint schema, mode or candidate differs from the checkout")
+            require(files_under(state_dir / state["evidence"]) == state["hashes"], "Release evidence changed")
+            if bundle := state.get("centralBundle"):
+                require(digest(state_dir / bundle["file"]) == bundle["sha256"], "Prepared Central bundle changed")
+            if verification := state.get("publicationVerification"):
+                require(digest(state_dir / verification["path"]) == verification["sha256"],
+                        "Publication verification report changed")
+            if args.command == "advance":
+                if args.dry_run:
+                    state = transition(state, args.action, args.pending)
+                else:
+                    require(not args.pending, "--pending is available for rehearsal only")
+                    state = advance_central(state, args.action, path)
+            elif args.command == "prepare-central":
+                state = prepare_central(state, state_dir, args.public_key.resolve())
+            elif args.command == "reconcile-central":
+                require(not args.dry_run, "Central reconciliation requires a live checkpoint")
+                state = advance_central(state, args.command, path, deployment=args.deployment)
+            elif args.command == "abort-central":
+                require(not args.dry_run, "Central abort requires a live checkpoint")
+                state = advance_central(state, args.command, path, confirmation=args.confirm)
+            elif args.command in {"promote-central", "reconcile-promotion", "verify-central"}:
+                require(not args.dry_run, "Central publication requires a live checkpoint")
+                if args.command == "promote-central":
+                    state = promote_central(state, path, args.confirm)
+                elif args.command == "reconcile-promotion":
+                    state = reconcile_promotion(state)
+                else:
+                    state = verify_public_central(state, path)
+            elif args.command in {"validate-portal", "submit-portal", "check-portal", "record-portal-rejection"}:
+                require(not args.dry_run, "Plugin Portal operations require a live checkpoint")
+                if args.command == "validate-portal":
+                    state = validate_portal(state, path)
+                elif args.command == "submit-portal":
+                    state = submit_portal(state, path, args.confirm)
+                elif args.command == "check-portal":
+                    state = check_portal(state, path)
+                else:
+                    state = reject_portal(state, path, args.confirm, args.notice)
+            elif args.command == "verify-publication":
+                require(not args.dry_run, "Public verification requires a live checkpoint")
+                state = verify_publication(state, path, args.public_key.resolve())
+            elif args.command == "prepare-release":
+                require(not args.dry_run, "Release review requires a live checkpoint")
+                state = release_finalization.prepare(state, state_dir, save_checkpoint, REPOSITORY,
+                                                     CENTRAL_REPOSITORY, PORTAL_REPOSITORY)
+                review = state["githubReview"]
+                print(f"Review {state_dir / review['directory']}")
+                print(f"Confirmation: v{candidate['version']} {candidate['commit']} {review['sha256']}")
+            elif args.command in {"finalize", "reconcile-finalization"}:
+                require(not args.dry_run, "GitHub finalization requires a live checkpoint")
+                environment = {**tool_environment(), "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
+                for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"):
+                    if name in os.environ:
+                        environment[name] = os.environ[name]
+                remote = release_finalization.GitHub(REPOSITORY, ROOT, environment)
+                state = release_finalization.advance(state, path, getattr(args, "confirm", None), remote,
+                                                     save_checkpoint, reconcile=args.command == "reconcile-finalization")
+        observation = " pending" if state.get("pending") else ""
+        print(f"{candidate['version']} ({candidate['commit']}) [{mode}] "
+              f"{state['lastAction']} -> {state['state']}{observation} (revision {state['revision']})")
+        if args.command != "status":
+            save_checkpoint(path, state)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ReleaseError, release_finalization.FinalizationError, OSError, ValueError, KeyError, TypeError,
+            ET.ParseError, zipfile.BadZipFile) as error:
+        sys.exit(f"release: {error}")

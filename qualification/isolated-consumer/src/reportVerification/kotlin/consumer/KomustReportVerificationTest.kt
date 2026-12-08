@@ -41,6 +41,16 @@ class KomustReportVerificationTest {
         assertEquals(actionableReportIds, projectedIds, "survivors.json must reconcile with report.json")
     }
 
+    @Test
+    fun `discovery can omit an inherited default argument`() {
+        val catalog = mapper.readTree(reportDirectory.resolve("authored-edits-main.json"))
+        val edit = catalog.path("edits").single {
+            it.path("operator").asText() == "argument-omission" &&
+                it.path("original").asText() == "calculator.add(2, 3)"
+        }
+        assertEquals("calculator.add(2)", edit.path("replacement").asText())
+    }
+
     private fun validate(schemaName: String, document: File): JsonNode {
         assertTrue(document.isFile, "missing komust report ${document.absolutePath}")
         val errors = factory.getSchema(schemaDirectory.resolve(schemaName).readText())

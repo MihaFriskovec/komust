@@ -1,0 +1,126 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.cyclonedx.Version
+import org.cyclonedx.parsers.JsonParser
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import java.security.MessageDigest
+
+plugins {
+    id 'org.cyclonedx.bom' version '3.6.1'
+}
+
+def manifestFile = file(providers.gradleProperty('komustQualificationManifest').get())
+def candidateRepository = file(providers.gradleProperty('komustCandidateRepository').get())
+def candidate = new JsonSlurper().parse(manifestFile)
+def marker = candidate.coordinates.find { it.artifact.endsWith('.gradle.plugin') }
+def adapter = candidate.coordinates.find { it.artifact == 'komust-gradle-plugin' }
+group = adapter.group
+version = candidate.candidateVersion
+
+repositories {
+    exclusiveContent {
+        forRepository {
+            maven { url = uri(candidateRepository) }
+        }
+        filter {
+            includeGroup(adapter.group)
+            includeGroup(marker.group)
+        }
+    }
+    mavenCentral()
+}
+
+// These run on separate classpaths in a consumer. Keep their version resolution independent.
+def entrypoints = [pluginClasspath: marker, compilerClasspath: candidate.coordinates.find {
+    it.artifact == 'komust-compiler-plugin'
+}, engineClasspath: candidate.coordinates.find { it.artifact == 'komust-engine' }]
+def classpaths = entrypoints.collectEntries { name, coordinate ->
+    def declared = configurations.dependencyScope("${name}Dependencies")
+    def classpath = configurations.resolvable(name) {
+        extendsFrom(declared.get())
+        attributes.attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage, Usage.JAVA_RUNTIME))
+    }
+    dependencies.add(declared.name, "${coordinate.group}:${coordinate.artifact}:${coordinate.version}")
+    [(name): classpath]
+}
+
+tasks.cyclonedxDirectBom {
+    includeConfigs = classpaths.keySet().toList()
+    schemaVersion = Version.VERSION_17
+    failOnUnresolvedDependencies = true
+    xmlOutput.convention(null as RegularFile)
+}
+
+def bomTask = tasks.named('cyclonedxDirectBom')
+def output = layout.file(providers.gradleProperty('komustSbomOutput').map { file(it) })
+tasks.register('qualifyDistributionSbom') {
+    description = 'Validates the staged consumer dependency graph and writes the release SBOM.'
+    dependsOn(bomTask)
+    inputs.file(manifestFile)
+    inputs.file(bomTask.flatMap { it.jsonOutput })
+    inputs.dir(candidateRepository)
+    outputs.file(output)
+    doLast {
+        def bom = new JsonSlurper().parse(bomTask.get().jsonOutput.get().asFile)
+        def byCoordinate = bom.components.collectEntries { [([it.group, it.name, it.version]): it] }
+        def resolved = classpaths.values().collectMany { classpath ->
+            classpath.get().incoming.resolutionResult.allComponents.collect { it.id }
+                .findAll { it instanceof ModuleComponentIdentifier }
+                .collect { [it.group, it.module, it.version] }
+        }.toSet()
+        if (byCoordinate.keySet() != resolved || byCoordinate.size() != bom.components.size()) {
+            throw new GradleException('SBOM differs from the resolved consumer classpaths')
+        }
+
+        def firstParty = candidate.coordinates.collectEntries { coordinate ->
+            def component = byCoordinate[[coordinate.group, coordinate.artifact, coordinate.version]]
+            if (component == null || coordinate.version != candidate.candidateVersion) {
+                throw new GradleException("Missing or mixed-version candidate component ${coordinate.artifact}")
+            }
+            def suffix = coordinate == marker ? 'pom' : 'jar'
+            def name = "${coordinate.artifact}-${coordinate.version}.$suffix"
+            def qualified = coordinate.files.find { it.name == name }
+            if (coordinate == marker) {
+                def pom = new File(candidateRepository,
+                    "${coordinate.group.replace('.', '/')}/${coordinate.artifact}/${coordinate.version}/$name")
+                def sha256 = MessageDigest.getInstance('SHA-256').digest(pom.bytes).encodeHex().toString()
+                component.hashes = [[alg: 'SHA-256', content: sha256]]
+            }
+            if (!qualified || !component.hashes?.any { it.alg == 'SHA-256' && it.content == qualified.sha256 }) {
+                throw new GradleException("SBOM artifact differs from qualification manifest: $name")
+            }
+            [(coordinate.artifact): component['bom-ref']]
+        }
+        def graph = bom.dependencies.collectEntries { [(it.ref): it.dependsOn] }
+        def markerRef = firstParty[marker.artifact]
+        def adapterRef = firstParty['komust-gradle-plugin']
+        def compilerRef = firstParty['komust-compiler-plugin']
+        def engineRef = firstParty['komust-engine']
+        def scopeRef = firstParty['komust-scope']
+
+        def publishedEdges = [
+            (markerRef): [adapterRef], (adapterRef): [scopeRef], (compilerRef): [scopeRef],
+            (engineRef): [], (scopeRef): [],
+        ]
+        publishedEdges.each { ref, expected ->
+            if (graph[ref].intersect(firstParty.values().toList()).toSet() != expected.toSet()) {
+                throw new GradleException("Unexpected first-party publication dependencies for $ref")
+            }
+        }
+
+        // The adapter resolves these modules by coordinate at runtime, outside its POM.
+        graph[adapterRef] = (graph[adapterRef] + [compilerRef, engineRef]).sort()
+        graph[bom.metadata.component['bom-ref']] = [markerRef]
+        bom.dependencies = graph.collect { ref, edges -> [ref: ref, dependsOn: edges] }
+        bom.metadata.component.properties = [[name: 'io.komust:release:commit', value: candidate.candidateCommit]]
+
+        def json = JsonOutput.prettyPrint(JsonOutput.toJson(bom)) + '\n'
+        def errors = new JsonParser().validate(json, Version.VERSION_17)
+        if (!errors.empty) {
+            throw new GradleException("Invalid CycloneDX 1.7 SBOM: $errors")
+        }
+        def target = output.get().asFile
+        target.parentFile.mkdirs()
+        target.text = json
+    }
+}

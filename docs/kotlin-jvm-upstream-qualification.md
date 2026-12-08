@@ -7,20 +7,33 @@ The reference for each of the three scoped upstream edits is its ordinary Gradle
 Use Python 3, JDK 21 and the repository wrapper (Gradle 9.7.1). Stage the Komust plugin and dependencies for the revision being measured.
 
 ```sh
-./gradlew --max-workers=1 \
-  :komust-scope:publishAllPublicationsToTestMavenRepository \
-  :komust-compiler-plugin:publishAllPublicationsToTestMavenRepository \
-  :komust-gradle-plugin:publishAllPublicationsToTestMavenRepository
+./gradlew --max-workers=1 publishAllPublicationsToTestMavenRepository
 
 python3 qualification/upstream-replay/run.py \
   --evidence /tmp/komust-upstream-240 --kotlin 2.4.0 --repeat
 ```
 
-Use a new evidence directory for each invocation. Use `--project okio`, `--project spring`, or `--project coroutines` to run one fixture. `--plan` validates the checked-in original sources, witnesses and all three literal patches against their archived hashes without Gradle. `--archive path/to/version-evidence.zip` also checks the historical archive checksum. Use `--offline` after warming dependency caches, and `--maven-repo` for a previously staged publication of the exact revision. The wrapper runs one project at a time. Each request uses `mutationReplay --qualified-ir --test-task :test` and the project's frozen zero-based, end-exclusive UTF-16 offsets. An inventory invocation runs `mutationDiscover --all compileKomustKotlin --continue` separately. Use `--inventory-only` to retry it without repeating the replay.
+Use a new evidence directory for each invocation. Use `--project okio`, `--project spring`, or `--project coroutines` to run one fixture. `--plan` validates the checked-in original sources, witnesses and all three literal patches against their archived hashes without Gradle. `--archive path/to/version-evidence.zip` also checks the historical archive checksum. Use `--offline` after warming dependency caches. Use `--maven-repo` and `--komust-version` for a staged publication of the exact revision. Use `--kotlin 2.4.21` or `--kotlin 2.5.0` for the release compatibility checks. The wrapper runs one project at a time. Each request uses `mutationReplay --qualified-ir --test-task :test` and the project's frozen zero-based, end-exclusive UTF-16 offsets. An inventory invocation runs `mutationDiscover --all compileKomustKotlin --continue` separately. Use `--inventory-only` to retry it without repeating the replay.
 
 Each evidence directory contains the exact Gradle arguments, wrapper log, raw stage JUnit XML, test root and JVM information, public replay report, authored catalog and mutation manifest when available. The inventory hashes the actual woven class. The witnesses record the loaded production class, code source, classfile major and observed behavior. The `samples.json` files contain only samples that passed those replay checks. A failed or partial run preserves the files that exist and reports the failure in `incomplete.json`. `--repeat` measures a clean request, an unchanged warm request and a warm request after a test helper source change that emits a marker while leaving the assertions intact. The isolated replay stages still compile and run their tasks on each request. Timing covers the wrapper process through completion and excludes the separate inventory step. RSS is the sampled sum for the wrapper and live descendants, in KiB. Samples occur approximately every 100 ms. A missing observation is recorded as null. Detached processes can fall outside that tree and shared memory can be counted more than once.
 
 The preserved historical `version-evidence.zip` is under `build/kotlin-version-experiment/` in the original experiment checkout. Its SHA-256 is `94ef166e337bf7bfc66d793b334f92d3d711cd5282dd8bf64c96506333155ecb`. The archive contains the measured historical report, pinned and adapted sources, reproduction scripts, Gradle logs, XML and manifests. A CRC check verified all 10,016 entries. For historical reruns, extract it under `build/kotlin-version-experiment/` in a scratch Komust checkout. Follow the archived README for `setup.py`, `bench.py`, `binary.py`, `incremental.py` and the two fixture matrices. Provide the pinned toolchains at the paths used by the scripts. The scripts vary by phase and include their own outputs. Keep this scratch separate from the preserved archive.
+
+## Existing Gradle modules
+
+The following checks ran ordinary tests and Komust against local checkouts of
+the upstream builds on Gradle 9.9.3 and JDK 24. Each run applied Komust by
+plugin ID via the staged Maven repository and selected one production file.
+
+| Upstream revision and Gradle module | Local build adjustments | Ordinary tests passed | Scoped mutants killed |
+| --- | --- | ---: | ---: |
+| [detekt `cf6c1af`](https://github.com/detekt/detekt/commit/cf6c1afdaacabf22dc621c376ce128da4b9f193c), `:detekt-utils` | Kotlin 2.5.0. Changed the module's JVM target from 17 to 24 and disabled predictive test selection for the qualification. The Java 17 compile classpath cannot consume Komust's JVM 21 artifact. | 23 | 8/8 in `PathFilters.kt` |
+| [http4k `c2e7f11`](https://github.com/http4k/http4k/commit/c2e7f11a88be410fff1cf02d38360fc48f96b9c2), `:http4k-config` | Updated the Kotlin version catalog pin to 2.4.21 and used the module's JVM 21 target. | 51 | 2/2 in `Port.kt` |
+
+Use the module's `test` task followed by `mutationTest --files` with the
+repository-relative production path. The paths used were
+`detekt-utils/src/main/kotlin/dev/detekt/utils/PathFilters.kt` and
+`core/config/src/main/kotlin/org/http4k/config/Port.kt`.
 
 ## Historical compiler controls
 
@@ -66,6 +79,15 @@ The first Spring inventory stopped during `:compileKomustDiscoveryKotlin` at a G
 On `99945ad`, the coroutines inventory completed `:compileKomustKotlin` on Kotlin 2.4.21 with seven mutation records. Its equality record `Errors.kt:84:12:EQ_TO_NE#0` points to `kotlinx.coroutines.flow.ErrorsKt` and [622, 676). The ordinary tests loaded `kotlinx.coroutines.flow.FlowKt__ErrorsKt` and the explicitly requested operator spans [661, 663). The separate `:compileKomustDiscoveryKotlin` task failed with `IrGenerationExtensionException: Extensions storage is not registered` in the nested Kotlin compiler environment.
 
 Commit `42548f0a465468efcdcf804290474b0a816623c3` initializes isolated extension storage for the nested compiler. With that one compiler plugin replacement, the exact Kotlin 2.4.21 coroutines inventory completed both Gradle tasks and wrote seven stock mutation records and one default authored edit. The actual woven class was `kotlinx.coroutines.flow.FlowKt__ErrorsKt` (major 65). The catalog proposes a disjunction-to-conjunction change in the guard `job == null || !job.isCancelled` at [565, 596). The qualified equality at [661, 663) was supplied explicitly in each replay. This run verifies that the compiler plugin built on 2.4.0 loads into the 2.4.21 compiler for both weaving and authored discovery.
+
+### Local stable rehearsal
+
+The staged `0.1.0` rehearsal completed all three scoped replays using Kotlin
+2.5.0, Gradle 9.7.1, a JDK 24 Gradle JVM, and a JDK 21 test toolchain. Each
+literal edit was killed by its pinned witness. The same test failed in
+confirmation and passed with the original source restored. Discovery and
+mutation compilation also completed for each specimen, including Spring's
+empty authored catalog.
 
 ### Integrated equivalent-outcome cost
 
