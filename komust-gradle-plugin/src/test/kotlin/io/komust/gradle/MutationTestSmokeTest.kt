@@ -85,6 +85,32 @@ class MutationTestSmokeTest {
         )
     }
 
+    @Test
+    fun `literal replay resolves the consumer test task after buildSrc`(@TempDir dir: File) {
+        dir.resolve("settings.gradle").writeText("rootProject.name = 'replay-fixture'\ninclude 'app'\n")
+        dir.resolve("buildSrc").mkdir()
+        dir.resolve("buildSrc/build.gradle").writeText("plugins { id 'java' }\n")
+        dir.resolve("app").mkdir()
+        dir.resolve("app/build.gradle").writeText("plugins { id 'java' }\n")
+        val capture = dir.resolve("capture").apply {
+            mkdir()
+            resolve("task-0").mkdir()
+        }
+        val init = dir.resolve("capture.gradle")
+        checkNotNull(javaClass.getResourceAsStream("/io/komust/gradle/literal-replay.init.gradle")).use { source ->
+            init.outputStream().use { source.copyTo(it) }
+        }
+
+        val run = gradle(
+            dir, ":app:test", "--dry-run", "--init-script", init.path,
+            "-Dkomust.replay.testTasks=:app:test", "-Dkomust.replay.capture=${capture.path}",
+            "-Dkomust.replay.listener=${dir.resolve("listener.jar").path}",
+        )
+
+        assertTrue(run.output.contains(":app:test SKIPPED"), run.output)
+        assertTrue(capture.resolve("failed-tasks").isFile, run.output)
+    }
+
     private fun gradle(dir: File, vararg args: String) =
         GradleRunner.create()
             .withProjectDir(dir)

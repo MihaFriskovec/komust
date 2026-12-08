@@ -23,4 +23,5 @@ notes reproduce the corresponding dated version section exactly.
 - Changed-file scope when Git uses mnemonic diff prefixes.
 - Worker exit reporting when a forced shutdown closes the process output pipe.
 - Mutation runs in projects that enable Gradle's configuration cache.
+- Verified replay in Gradle builds that use `buildSrc`.
 

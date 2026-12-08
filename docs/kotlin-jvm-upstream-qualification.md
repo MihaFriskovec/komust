@@ -35,6 +35,30 @@ repository-relative production path. The paths used were
 `detekt-utils/src/main/kotlin/dev/detekt/utils/PathFilters.kt` and
 `core/config/src/main/kotlin/org/http4k/config/Port.kt`.
 
+### Hoplite on Gradle 8
+
+[Hoplite 2.9.0](https://github.com/sksamuel/hoplite/commit/502e9800cac34314296cba8b93a50c75cd666084)
+passed both original `PortValidatorTest` tests on Gradle 8.14.8, JDK 24,
+Kotlin 2.4.21 and Kotest 6.1.4. The local build loaded only `:hoplite-core`
+and compiled only that spec. The production file and spec were unchanged.
+
+Verified replay reported `KILLED` when changing the upper-bound comparison
+in `PortValidator.kt` from `>` to `<=`. From the adapted upstream checkout,
+with Komust applied in `:hoplite-core`, run:
+
+```bash
+./gradlew :hoplite-core:mutationReplay \
+  --source hoplite-core/src/main/kotlin/com/sksamuel/hoplite/resolver/validator/PortValidator.kt \
+  --start-offset 716 --end-offset 717 --original '>' --replacement '<=' \
+  --test-task :hoplite-core:test
+```
+
+In this Kotest build, JUnit Platform found no tests from the compiled
+classpath root and ran both tests when asked to rerun an individual test ID.
+Automatic `mutationTest` could not attribute coverage to individual tests.
+Verified replay exercised the original Kotest spec through Hoplite's Gradle
+`Test` task.
+
 ## Historical compiler controls
 
 | Komust source | Kotlin | Binary and source evidence | Default | Expanded | Catalog default / expanded |

@@ -3,6 +3,8 @@ import org.gradle.api.tasks.testing.Test
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipFile
 
+if (gradle.parent != null) return
+
 def output = new File(System.getProperty('komust.replay.capture'))
 def manifest = new File(System.getProperty('komust.replay.irManifest'))
 def binding = System.getProperty('komust.replay.irBinding').split('\n', -1)

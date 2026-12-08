@@ -9,6 +9,8 @@ import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 
+if (gradle.parent != null) return
+
 // Retain only hashes. In particular, environment variables and system properties can contain secrets.
 def sha = { byte[] bytes -> MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() }
 def fileContent = { File file ->

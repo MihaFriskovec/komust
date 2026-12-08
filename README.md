@@ -219,6 +219,9 @@ Apply the plugin to a Kotlin/JVM Gradle project whose tests use JUnit Platform.
 Komust requires a consumer JVM target of 21 or higher and uses the JVM running
 Gradle for the mutation engine.
 
+`mutationTest` requires a JUnit Platform engine that discovers tests from
+compiled classpath roots and can rerun individual test IDs.
+
 `mutationTest` runs in projects that enable Gradle's configuration cache.
 Gradle discards the configuration-cache entry for those runs.
 

@@ -6,6 +6,7 @@ def failedTasks = Collections.synchronizedList([])
 def stageOutput = new File(System.getProperty('komust.replay.capture'))
 def budgeted = Boolean.getBoolean('komust.replay.testTimeout')
 gradle.projectsEvaluated {
+    if (gradle.parent != null) return
     def paths = System.getProperty('komust.replay.testTasks').split(',')
     def listener = new File(System.getProperty('komust.replay.listener'))
     Test precedingTest = null
@@ -39,6 +40,7 @@ gradle.projectsEvaluated {
 }
 
 gradle.taskGraph.afterTask { task, state ->
+    if (gradle.parent != null) return
     if (state.failure != null) failedTasks.add(task.path)
     def capture = captures[task.path]
     if (capture != null) {
@@ -48,6 +50,7 @@ gradle.taskGraph.afterTask { task, state ->
 }
 
 gradle.buildFinished {
+    if (gradle.parent != null) return
     new File(stageOutput, 'failed-tasks').text = failedTasks.toList().sort().join('\n')
 }
 
