@@ -1,5 +1,6 @@
 package io.komust.release;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import feign.FeignException;
 import java.net.InetSocketAddress;
@@ -20,6 +21,46 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CentralTransportTest {
+    @Test
+    void distinguishesDocumentedAbsenceAfterLostDeleteFromOtherErrors() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var writes = new AtomicInteger();
+        var status = new AtomicInteger(404);
+        var body = new AtomicReference<>("{\"httpStatus\":404,\"errorCode\":10404}");
+        server.createContext("/deployment/42", exchange -> {
+            try (exchange) {
+                assertEquals("DELETE", exchange.getRequestMethod());
+                writes.incrementAndGet();
+                exchange.sendResponseHeaders(503, -1);
+            }
+        });
+        server.createContext("/status", exchange -> {
+            try (exchange) {
+                assertEquals("id=42", exchange.getRequestURI().getQuery());
+                var bytes = body.get().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(status.get(), bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+        try {
+            var client = CentralTransport.client("http://127.0.0.1:" + server.getAddress().getPort(),
+                "rehearsal-user", "rehearsal-token", "");
+            var json = new ObjectMapper();
+            assertThrows(FeignException.ServiceUnavailable.class, () -> client.delete("42"));
+            assertEquals(Map.of("deploymentId", "42", "notFound", true),
+                CentralTransport.deploymentStatus(client, "42", json));
+            body.set("{\"httpStatus\":404,\"errorCode\":12345}");
+            assertThrows(FeignException.NotFound.class, () -> CentralTransport.deploymentStatus(client, "42", json));
+            status.set(403);
+            body.set("{\"httpStatus\":403,\"errorCode\":10403}");
+            assertThrows(FeignException.Forbidden.class, () -> CentralTransport.deploymentStatus(client, "42", json));
+            assertEquals(1, writes.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @Test
     void verifiesExactBytesFromTheSpecificPrivateDeployment(@TempDir Path directory) throws Exception {
         String path = "io/komust/komust-scope/0.1.0/komust-scope-0.1.0.pom";

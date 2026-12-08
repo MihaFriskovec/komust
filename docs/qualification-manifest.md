@@ -137,6 +137,12 @@ can be checked again without sending the ZIP again. To drop a private
 validated or failed deployment, use `abort-central --confirm "VERSION
 DEPLOYMENT_ID"`.
 
+If the drop response is lost, use `reconcile-abort` with the Central token.
+It checks the recorded deployment ID and confirms that none of the candidate's
+Central files are public before recording the abort. A deployment that still
+appears private stays pending. If publication has started, continue with
+`verify-central`. [Central Publisher API](https://central.sonatype.org/publish/publish-portal-api/#publish-or-drop-the-deployment)
+
 ## Promote and verify Central
 
 Before promoting Central, run the Plugin Portal validation below for the same

@@ -305,6 +305,58 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(result["state"], "Central Aborted")
                 self.assertEqual(result["revision"], 5)
 
+    def test_lost_abort_response_reconciles_without_resending_delete(self):
+        advance, reconcile = release["advance_central"], release["reconcile_abort"]
+        deployment = "9f47aa82-af0f-49ac-89a5-9d8a53bf9f2d"
+        candidate = {"version": "0.1.0", "commit": "a" * 40, "group": "io.komust"}
+        state = {"mode": "live", "state": "Central Validation Failed", "revision": 4,
+                 "candidate": candidate, "centralBundle": {"file": "qualified-central.zip"},
+                 "centralDeployment": deployment}
+        status = {"deploymentId": deployment, "deploymentName": state["centralBundle"]["file"],
+                  "deploymentState": "FAILED"}
+        confirmation = f"0.1.0 {deployment}"
+        writes = []
+        public_checks = []
+
+        with tempfile.TemporaryDirectory() as scratch:
+            checkpoint = Path(scratch) / "checkpoint.json"
+
+            def transport(action, argument):
+                self.assertEqual(argument, deployment)
+                if action == "status":
+                    return status
+                self.assertEqual(action, "drop")
+                self.assertTrue(json.loads(checkpoint.read_bytes())["centralAbortPending"])
+                writes.append(argument)
+                raise release["ReleaseError"]("Lost delete response")
+
+            with patch.dict(advance.__globals__, {
+                "central_transport": lambda: transport,
+                "require_unpublished_central": lambda *args: public_checks.append(args),
+            }):
+                with self.assertRaisesRegex(release["ReleaseError"], "Lost delete response"):
+                    advance(state, "abort-central", checkpoint, confirmation=confirmation)
+                frozen = json.loads(checkpoint.read_bytes())
+                with self.assertRaisesRegex(release["ReleaseError"], "reconcile-abort"):
+                    advance(frozen, "abort-central", checkpoint, confirmation=confirmation)
+                self.assertTrue(reconcile(frozen, checkpoint)["pending"])
+                self.assertEqual(public_checks, [])
+                status = {**status, "deploymentState": "PUBLISHING",
+                          "purls": [f"pkg:maven/io.komust/{artifact}@0.1.0" for artifact in release["CENTRAL"]]}
+                publishing = reconcile(frozen, checkpoint)
+                self.assertEqual(publishing["state"], "Central Publishing")
+                self.assertFalse(publishing["centralAbortPending"])
+                status = {"deploymentId": "different", "notFound": True}
+                with self.assertRaisesRegex(release["ReleaseError"], "could not find"):
+                    reconcile(frozen, checkpoint)
+                status = {"deploymentId": deployment, "notFound": True}
+                aborted = reconcile(frozen, checkpoint)
+                self.assertEqual(aborted["state"], "Central Aborted")
+                self.assertFalse(aborted["centralAbortPending"])
+                self.assertFalse(aborted["pending"])
+                self.assertEqual(public_checks, [(frozen, checkpoint)])
+                self.assertEqual(writes, [deployment])
+
     def test_ambiguous_upload_is_recorded_before_network_and_cannot_be_retried(self):
         advance = release["advance_central"]
         deployment = "9f47aa82-af0f-49ac-89a5-9d8a53bf9f2d"

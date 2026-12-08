@@ -391,6 +391,7 @@ def valid_deployment(deployment):
 
 
 def check_deployment_identity(state, deployment, response):
+    require(not response.get("notFound"), "Central could not find the recorded deployment")
     require(response["deploymentId"] == deployment
             and response["deploymentName"] == state["centralBundle"]["file"],
             "Central status belongs to a different deployment or bundle")
@@ -448,6 +449,23 @@ def reconcile_promotion(state):
     if status == "FAILED":
         return {**updated, "state": "Central Promotion Failed", "centralPromotionPending": False, "pending": False}
     # VALIDATED does not prove that the asynchronous publish request was never accepted.
+    return updated
+
+
+def reconcile_abort(state, checkpoint):
+    require(state.get("centralAbortPending") and not state.get("versionConsumed"),
+            "No ambiguous private Central abort to reconcile")
+    deployment = state["centralDeployment"]
+    response = central_transport()("status", deployment)
+    updated = {**state, "revision": state["revision"] + 1, "lastAction": "reconcile-abort"}
+    if response == {"deploymentId": deployment, "notFound": True}:
+        require_unpublished_central(state, checkpoint)
+        return {**updated, "state": "Central Aborted", "centralAbortPending": False, "pending": False}
+    status = check_deployment_identity(state, deployment, response)
+    updated["centralStatus"] = status
+    if status in {"PUBLISHING", "PUBLISHED"}:
+        return {**updated, "state": "Central Publishing", "centralAbortPending": False}
+    # A deployment which is still private may have an in-flight delete request.
     return updated
 
 
@@ -849,7 +867,7 @@ def verify_publication(state, checkpoint, public_key):
 
 
 def advance_central(state, action, checkpoint, *, deployment=None, confirmation=None):
-    require(not state.get("centralAbortPending"), "Check the outcome of the pending abort in Central Portal")
+    require(not state.get("centralAbortPending"), "Use reconcile-abort to check the pending Central abort")
     require(not state.get("centralPromotionPending"), "Reconcile the pending Central promotion before a write")
     if action == "upload-central":
         require(state["state"] == "Qualified Candidate" and state.get("centralBundle")
@@ -915,6 +933,7 @@ def main():
     reconcile.add_argument("--deployment", required=True)
     abort = commands.add_parser("abort-central", help="Drop a private validated or rejected deployment")
     abort.add_argument("--confirm", required=True)
+    commands.add_parser("reconcile-abort", help="Check the outcome of a pending Central abort")
     promote = commands.add_parser("promote-central", help="Publish the privately verified deployment")
     promote.add_argument("--confirm", required=True)
     commands.add_parser("reconcile-promotion", help="Read the outcome of a pending Central promotion")
@@ -995,6 +1014,9 @@ def main():
             elif args.command == "abort-central":
                 require(not args.dry_run, "Central abort requires a live checkpoint")
                 state = advance_central(state, args.command, path, confirmation=args.confirm)
+            elif args.command == "reconcile-abort":
+                require(not args.dry_run, "Central reconciliation requires a live checkpoint")
+                state = reconcile_abort(state, path)
             elif args.command in {"promote-central", "reconcile-promotion", "verify-central"}:
                 require(not args.dry_run, "Central publication requires a live checkpoint")
                 if args.command == "promote-central":

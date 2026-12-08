@@ -2,6 +2,7 @@ package io.komust.release;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import feign.Feign;
+import feign.FeignException;
 import feign.Param;
 import feign.Request;
 import feign.RequestLine;
@@ -80,6 +81,24 @@ public final class CentralTransport {
         return verified;
     }
 
+    static Map<String, ?> deploymentStatus(DeploymentArtifacts client, String id, ObjectMapper json) throws Exception {
+        try {
+            var deployment = client.status(Map.of("id", id));
+            return Map.of(
+                "deploymentId", deployment.getDeploymentId(),
+                "deploymentName", deployment.getDeploymentName(),
+                "deploymentState", deployment.getDeploymentState().name(),
+                "purls", deployment.getPurls() == null ? java.util.List.of() : deployment.getPurls());
+        } catch (FeignException.NotFound failure) {
+            var error = json.readTree(failure.contentUTF8());
+            if (error != null && error.path("httpStatus").intValue() == 404
+                    && error.path("errorCode").intValue() == 10404) {
+                return Map.of("deploymentId", id, "notFound", true);
+            }
+            throw failure;
+        }
+    }
+
     public static void main(String[] args) {
         try {
             var client = client(CENTRAL, System.getenv("MAVEN_CENTRAL_USERNAME"), System.getenv("MAVEN_CENTRAL_PASSWORD"),
@@ -93,14 +112,7 @@ public final class CentralTransport {
                     var id = client.upload(form);
                     System.out.println(output.writeValueAsString(Map.of("deploymentId", id.trim())));
                 }
-                case "status" -> {
-                    var deployment = client.status(Map.of("id", args[1]));
-                    System.out.println(output.writeValueAsString(Map.of(
-                        "deploymentId", deployment.getDeploymentId(),
-                        "deploymentName", deployment.getDeploymentName(),
-                        "deploymentState", deployment.getDeploymentState().name(),
-                        "purls", deployment.getPurls() == null ? java.util.List.of() : deployment.getPurls())));
-                }
+                case "status" -> System.out.println(output.writeValueAsString(deploymentStatus(client, args[1], output)));
                 case "drop" -> {
                     client.delete(args[1]);
                     System.out.println("{\"dropped\":true}");
