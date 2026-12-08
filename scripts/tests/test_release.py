@@ -369,7 +369,9 @@ class ReleaseTest(unittest.TestCase):
             "head_sha": candidate["commit"], "conclusion": "success",
         }
         artifact = {"id": 123, "digest": sha256, "expired": False}
-        review = {"state": "approved", "environments": [{"name": release["ENVIRONMENT"]}]}
+        reviewer = {"login": "maintainer", "id": 13}
+        review = {"state": "approved", "comment": "Qualify 19/2", "user": reviewer,
+                  "environments": [{"name": release["ENVIRONMENT"]}]}
         responses = {
             "actions/runs/19/attempts/2": run,
             "actions/runs/19/approvals": [review],
@@ -379,7 +381,9 @@ class ReleaseTest(unittest.TestCase):
             "github": responses.__getitem__, "command": lambda *args: payload,
         }):
             output = Path(scratch) / "evidence"
-            self.assertEqual(download(19, 2, candidate, output)["digest"], sha256)
+            imported = download(19, 2, candidate, output)
+            self.assertEqual(imported["digest"], sha256)
+            self.assertEqual(imported["reviewers"], [reviewer])
             self.assertEqual((output / "qualification-2-stage/example").read_text(), "qualified bytes")
             push = {"event": "push", "head_branch": "release-candidate/0.1.0",
                     "head_repository": {"full_name": release["REPOSITORY"]}}
@@ -393,12 +397,18 @@ class ReleaseTest(unittest.TestCase):
             for record, key, wrong, message in (
                 (artifact, "digest", "sha256:wrong", "artifact digest"),
                 (review, "state", "rejected", "qualification approval"),
+                (review, "comment", "Qualify 19/1", "qualification approval"),
+                (review, "comment", "", "qualification approval"),
                 (run, "path", "other.yml", "does not qualify"),
             ):
                 with self.subTest(field=key), patch.dict(record, {key: wrong}):
                     with self.assertRaisesRegex(release["ReleaseError"], message):
                         download(19, 2, candidate, Path(scratch) / "rejected")
                     self.assertFalse((Path(scratch) / "rejected").exists())
+
+            responses["actions/runs/19/approvals"].append({**review, "state": "rejected"})
+            with self.assertRaisesRegex(release["ReleaseError"], "qualification approval"):
+                download(19, 2, candidate, Path(scratch) / "contradictory")
 
     def test_dry_run_path_keeps_pending_and_terminal_states_distinct(self):
         transition = release["transition"]

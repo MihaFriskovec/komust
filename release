@@ -208,10 +208,14 @@ def download_evidence(run, attempt, candidate, destination):
     require(record["id"] == run and record["run_attempt"] == attempt and accepted_trigger
             and record["path"] == WORKFLOW and record["head_sha"] == candidate["commit"]
             and record["conclusion"] == "success", "GitHub run attempt does not qualify this checkout")
-    approvals = github(f"{run_path}/approvals")
-    require(any(review["state"] == "approved" and any(
-        item["name"] == ENVIRONMENT for item in review["environments"]) for review in approvals),
-        "The run has no recorded release qualification approval")
+    approval_comment = f"Qualify {run}/{attempt}"
+    reviews = [review for review in github(f"{run_path}/approvals")
+               if (review.get("comment") or "").strip() == approval_comment
+               and any(item["name"] == ENVIRONMENT for item in review["environments"])]
+    reviewers = {(review["user"]["id"], review["user"]["login"]) for review in reviews
+                 if review["state"] == "approved" and review.get("user")}
+    require(reviewers and not any(review["state"] == "rejected" for review in reviews),
+            f"The attempt has no recorded release qualification approval with comment '{approval_comment}'")
     artifact_name = f"qualified-release-{attempt}"
     artifacts = github(f"{run_path}/artifacts?name={artifact_name}")["artifacts"]
     require(len(artifacts) == 1 and not artifacts[0]["expired"], "Missing current qualification artifact")
@@ -231,7 +235,8 @@ def download_evidence(run, attempt, candidate, destination):
                     and not stat.S_ISLNK(item.external_attr >> 16), "Unsafe path in qualification artifact")
             seen.add(path)
         archive.extractall(destination)
-    return {"run": run, "attempt": attempt, "artifact": artifact["id"], "digest": artifact["digest"]}
+    return {"run": run, "attempt": attempt, "artifact": artifact["id"], "digest": artifact["digest"],
+            "reviewers": [{"id": user_id, "login": login} for user_id, login in sorted(reviewers)]}
 
 
 def save_checkpoint(path, state, *, replace=os.replace):

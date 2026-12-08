@@ -92,6 +92,15 @@ jobs:
             build/nmcp/verification.txt
             komust-example/build/komust/report.json
           if-no-files-found: error
+      - name: Show the candidate approval comment
+        if: steps.stage.outputs.repository == 'build/qualification-repository'
+        run: |
+          {
+            printf '### Release qualification review\n\n'
+            printf 'Candidate commit: `%s`\n\n' "$GITHUB_SHA"
+            printf 'On the release-qualification approval, enter this comment: `Qualify %s/%s`.\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   consumer:
     name: Gradle ${{ matrix.gradle }} · JDK ${{ matrix.java }} · Kotlin ${{ matrix.kotlin }}

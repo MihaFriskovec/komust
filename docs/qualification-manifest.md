@@ -73,6 +73,10 @@ reviewer before pushing a fixed-version candidate. A push to
 The branch version must match `gradle.properties`. Once the workflow is on
 the default branch, it can also be dispatched manually.
 
+When approving `release-qualification`, copy the comment shown in the stage
+summary. It has the form `Qualify RUN_ID/ATTEMPT`. Use the comment for the
+attempt being reviewed, including when all jobs are rerun.
+
 With the qualified commit checked out, use Python 3.11 or newer and an
 authenticated GitHub CLI to import the successful run attempt. The state
 directory must be outside the checkout.
@@ -82,7 +86,7 @@ directory must be outside the checkout.
 ./release --state-dir /path/to/komust-release status
 ```
 
-Import verifies GitHub's archive digest and review history, the candidate
+Import verifies GitHub's archive digest and attempt-specific approval, the candidate
 version and commit, the staged repository, the Central bundle contents, and
 the SBOM identity. It stores a local copy of the evidence with a checkpoint
 that records the file digests.
