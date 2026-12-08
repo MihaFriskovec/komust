@@ -23,19 +23,17 @@ pluginManagement {
 includeBuild("../")              // substitutes io.komust:* libraries from source too
 ```
 
-and `komust-example/build.gradle.kts` applies it **by id with no version** — the
-composite build substitutes it from source, so there is nothing to keep in sync and
-nothing that can rot on a version bump:
+`komust-example/build.gradle.kts` uses a plugin alias. The example settings
+derive the alias from the identity and version in the root `gradle.properties`.
 
 ```kotlin
 plugins {
     kotlin("jvm") version "2.4.0"
-    id("io.komust")              // no version — resolved from ../
+    alias(libs.plugins.komust)
 }
 ```
 
-No `publishToMavenLocal`, no pinned version, no separate wrapper. It is not part of
-the root `./gradlew build`; you invoke it explicitly (below).
+Run the example separately from the root build using the command below.
 
 ## Run it
 

@@ -1,28 +1,33 @@
-rootProject.name = "komust-example"
+import java.util.Properties
 
 pluginManagement {
-    // Consume the `io.komust` plugin straight from source via a composite build
-    // (decision: issue #55). `includeBuild("../")` points at the komust root;
-    // Gradle substitutes the plugin's marker artifact — and the engine /
-    // compiler-plugin artifacts it pulls in — from that build. No publish step,
-    // and nothing to keep in sync: the example always tracks current source.
     includeBuild("../")
     repositories {
-        // The Kotlin Gradle plugin (applied with a version below) resolves here;
-        // `io.komust` comes from the included build, so it needs no repository.
         gradlePluginPortal()
         mavenCentral()
     }
 }
 
-// Also include the root at the top level so the composite substitutes the plugin's
-// *library* coordinates from source too — `io.komust:komust-engine` (forked by the
-// mutationTest task) and `io.komust:komust-compiler-plugin` (the runtime guard, and
-// the home of the @SuppressMutations annotation the example imports). Same build as
-// the pluginManagement include above; Gradle dedupes it.
+rootProject.name = "komust-example"
+
+// Substitute the engine and compiler artifacts from the same source build.
 includeBuild("../")
 
+val komustProperties = Properties().apply {
+    file("../gradle.properties").reader().use { load(it) }
+}
+val komustPluginId = when (val identity = komustProperties.getProperty("komustPublicIdentity")) {
+    "preferred" -> "io.komust"
+    "github-fallback" -> "io.github.mihafriskovec.komust"
+    else -> error("Unknown komustPublicIdentity '$identity'")
+}
+
 dependencyResolutionManagement {
+    versionCatalogs {
+        create("libs") {
+            plugin("komust", komustPluginId).version(komustProperties.getProperty("komustVersion"))
+        }
+    }
     repositories {
         mavenCentral()
     }

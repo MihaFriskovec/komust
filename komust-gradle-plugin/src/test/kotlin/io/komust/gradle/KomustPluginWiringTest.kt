@@ -63,7 +63,8 @@ class KomustPluginWiringTest {
 
     @Test fun `getPluginArtifact and compilerPluginId point at the compiler plugin`() {
         val plugin = KomustGradlePlugin()
-        assertEquals("io.komust", plugin.getPluginArtifact().groupId)
+        val group = System.getProperty("komust.group") ?: error("komust.group not set")
+        assertEquals(group, plugin.getPluginArtifact().groupId)
         assertEquals("komust-compiler-plugin", plugin.getPluginArtifact().artifactId)
         assertEquals("io.komust.compiler", plugin.getCompilerPluginId())
     }

@@ -28,6 +28,7 @@ class MutationTestSmokeTest {
     private val testMavenRepo = System.getProperty("komust.testMavenRepo")
         ?: error("komust.testMavenRepo system property not set — see komust-gradle-plugin/build.gradle.kts")
     private val komustVersion = System.getProperty("komust.version") ?: error("komust.version not set")
+    private val komustPluginId = System.getProperty("komust.pluginId") ?: error("komust.pluginId not set")
     private val kotlinVersion = System.getProperty("komust.kotlinVersion") ?: error("komust.kotlinVersion not set")
 
     @Test
@@ -114,7 +115,7 @@ class MutationTestSmokeTest {
             """
             plugins {
                 kotlin("jvm") version "$kotlinVersion"
-                id("io.komust") version "$komustVersion"
+                id("$komustPluginId") version "$komustVersion"
             }
             dependencies {
                 testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")

@@ -15,6 +15,18 @@ reviewers on the `release-qualification` GitHub environment to approve the
 candidate documentation. After a workflow failure, rerun all jobs so the
 bundle contains evidence from a single attempt.
 
+The preferred publication uses Maven group `io.komust` and Gradle plugin ID
+`io.komust`. Confirm that the release account controls the namespace in Maven
+Central and can publish the plugin ID through the Gradle Plugin Portal.
+
+If either registry definitively rejects ownership of the preferred identity,
+record that decision before selecting `komustPublicIdentity=github-fallback` in
+`gradle.properties`. The fallback uses Maven group
+`io.github.mihafriskovec` and plugin ID `io.github.mihafriskovec.komust`.
+Update the installation example in `README.md` to that plugin ID, then qualify
+the new commit from the beginning. Keep the preferred identity while those
+ownership checks are pending.
+
 Run the verifier against the staged repository:
 
 ```shell
