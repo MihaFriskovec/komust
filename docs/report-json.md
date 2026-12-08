@@ -24,7 +24,7 @@ report order.
   "run": {
     "startedAt": "2026-08-30T10:00:00Z",
     "finishedAt": "2026-08-30T10:00:42Z",
-    "komustVersion": "0.1.0-SNAPSHOT",
+    "komustVersion": "0.1.0",
     "operators": ["arithmetic", "relational"],
     "counts": { "total": 4, "killed": 1, "survived": 1, "noCoverage": 1, "timeout": 1 }
   },

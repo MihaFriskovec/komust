@@ -6,8 +6,8 @@ mutation testing. It applies the plugin to a small pricing/cart library, runs th
 mutants **killed**, a **surviving** mutant (a real gap in the tests), and a
 **no-coverage** method (code shipped with no test at all).
 
-> This example lives inside the komust repo and consumes the plugin **straight from
-> source** — there is no published release to depend on yet.
+> This example lives inside the komust repo and consumes the plugin straight
+> from the same checkout.
 
 ## How it consumes the plugin
 

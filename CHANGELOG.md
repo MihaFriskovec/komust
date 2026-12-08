@@ -5,6 +5,8 @@ notes reproduce the corresponding dated version section exactly.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-08
+
 ### Added
 
 - Release qualification for public documentation and release notes.

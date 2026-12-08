@@ -13,9 +13,9 @@ The primary output is `survivors.json` — a token-dense file listing only the
 actionable gaps in your test suite, each carrying a "write a test that does X"
 instruction sized for an AI agent's context window.
 
-> **Alpha evaluation prerelease:** the public compatibility surface may change.
-> The repository currently builds `0.1.0-SNAPSHOT`, which is not published to
-> Maven Central yet. Use a composite build to consume development source.
+The [source example](komust-example/README.md) runs directly from a checkout.
+The installation below uses the Gradle Plugin Portal and Maven Central once
+`0.1.0` is published.
 
 ## Features
 
@@ -37,7 +37,6 @@ instruction sized for an AI agent's context window.
 ```kotlin
 pluginManagement {
     repositories {
-        mavenLocal()          // until published to Maven Central
         gradlePluginPortal()
         mavenCentral()
     }
@@ -49,7 +48,7 @@ pluginManagement {
 ```kotlin
 plugins {
     kotlin("jvm") version "2.5.0"
-    id("io.komust") version "0.1.0-SNAPSHOT"
+    id("io.komust") version "0.1.0"
 }
 ```
 
