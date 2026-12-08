@@ -201,7 +201,11 @@ def require_no_dry_run_credentials():
 def download_evidence(run, attempt, candidate, destination):
     run_path = f"actions/runs/{run}"
     record = github(f"{run_path}/attempts/{attempt}")
-    require(record["id"] == run and record["run_attempt"] == attempt and record["event"] == "workflow_dispatch"
+    accepted_trigger = record["event"] == "workflow_dispatch" or (
+        record["event"] == "push" and record["head_branch"] == f"release-candidate/{candidate['version']}"
+        and record["head_repository"]["full_name"].lower() == REPOSITORY.lower()
+    )
+    require(record["id"] == run and record["run_attempt"] == attempt and accepted_trigger
             and record["path"] == WORKFLOW and record["head_sha"] == candidate["commit"]
             and record["conclusion"] == "success", "GitHub run attempt does not qualify this checkout")
     approvals = github(f"{run_path}/approvals")

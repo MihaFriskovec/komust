@@ -55,6 +55,12 @@ libraries from Maven Central.
 
 ## Import a candidate
 
+Configure the GitHub `release-qualification` environment with a required
+reviewer before pushing a fixed-version candidate. A push to
+`release-candidate/VERSION` runs credential-free qualification for that commit.
+The branch version must match `gradle.properties`. Once the workflow is on
+the default branch, it can also be dispatched manually.
+
 With the qualified commit checked out, use Python 3.11 or newer and an
 authenticated GitHub CLI to import the successful run attempt. The state
 directory must be outside the checkout.

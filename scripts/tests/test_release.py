@@ -358,7 +358,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_import_adapter_checks_workflow_approval_and_archive_digest(self):
         download = release["download_evidence"]
-        candidate = {"commit": "a" * 40}
+        candidate = {"commit": "a" * 40, "version": "0.1.0"}
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as bundle:
             bundle.writestr("qualification-2-stage/example", "qualified bytes")
@@ -381,6 +381,15 @@ class ReleaseTest(unittest.TestCase):
             output = Path(scratch) / "evidence"
             self.assertEqual(download(19, 2, candidate, output)["digest"], sha256)
             self.assertEqual((output / "qualification-2-stage/example").read_text(), "qualified bytes")
+            push = {"event": "push", "head_branch": "release-candidate/0.1.0",
+                    "head_repository": {"full_name": release["REPOSITORY"]}}
+            with patch.dict(run, push):
+                pushed = Path(scratch) / "pushed"
+                self.assertEqual(download(19, 2, candidate, pushed)["digest"], sha256)
+                for fields in ({"head_branch": "release-candidate/0.2.0"},
+                               {"head_branch": "main"}, {"head_repository": {"full_name": "fork/komust"}}):
+                    with patch.dict(run, fields), self.assertRaisesRegex(release["ReleaseError"], "does not qualify"):
+                        download(19, 2, candidate, Path(scratch) / "rejected")
             for record, key, wrong, message in (
                 (artifact, "digest", "sha256:wrong", "artifact digest"),
                 (review, "state", "rejected", "qualification approval"),

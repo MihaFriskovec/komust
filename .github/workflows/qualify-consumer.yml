@@ -2,12 +2,16 @@ name: qualify-consumer
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'release-candidate/*'
 
 permissions:
   contents: read
 
 jobs:
   stage:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.stage.outputs.version }}
@@ -30,6 +34,10 @@ jobs:
         run: |
           version=$(sed -n 's/^komustVersion=//p' gradle.properties)
           identity=$(sed -n 's/^komustPublicIdentity=//p' gradle.properties)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/heads/release-candidate/$version" ]]; then
+            echo "The candidate branch must match the checked-in version"
+            exit 1
+          fi
           case "$identity" in
             preferred) group=io.komust; plugin_id=io.komust ;;
             github-fallback) group=io.github.mihafriskovec; plugin_id=io.github.mihafriskovec.komust ;;
