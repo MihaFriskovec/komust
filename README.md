@@ -48,7 +48,7 @@ pluginManagement {
 ```kotlin
 plugins {
     kotlin("jvm") version "2.5.0"
-    id("io.komust") version "0.1.0"
+    id("io.github.mihafriskovec.komust") version "0.1.0"
 }
 ```
 

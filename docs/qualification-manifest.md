@@ -15,17 +15,18 @@ reviewers on the `release-qualification` GitHub environment to approve the
 candidate documentation. After a workflow failure, rerun all jobs so the
 bundle contains evidence from a single attempt.
 
-The preferred publication uses Maven group `io.komust` and Gradle plugin ID
-`io.komust`. Confirm that the release account controls the namespace in Maven
-Central and can publish the plugin ID through the Gradle Plugin Portal.
+For 0.1.0, `komustPublicIdentity=github-fallback` selects Maven group
+`io.github.mihafriskovec` and Gradle plugin ID
+`io.github.mihafriskovec.komust`. The `.io` registry WHOIS returned
+“Domain not found” for `komust.io` on 2026-12-08, and public DNS returned no
+delegation for the domain. The GitHub-based coordinates use the repository
+owner's GitHub account. Confirm that the release account controls the
+namespace in Maven Central and can publish the plugin ID through the Gradle
+Plugin Portal before uploading.
 
-If either registry definitively rejects ownership of the preferred identity,
-record that decision before selecting `komustPublicIdentity=github-fallback` in
-`gradle.properties`. The fallback uses Maven group
-`io.github.mihafriskovec` and plugin ID `io.github.mihafriskovec.komust`.
-Update the installation example in `README.md` to that plugin ID, then qualify
-the new commit from the beginning. Keep the preferred identity while those
-ownership checks are pending.
+The `preferred` identity uses Maven group and Gradle plugin ID `io.komust`.
+Changing the public identity requires updating the installation example in
+`README.md` and qualifying the new commit from the beginning.
 
 Run the verifier against the staged repository:
 
