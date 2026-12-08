@@ -36,7 +36,7 @@ class MutationTestSmokeTest {
     ) {
         writeFixture(dir)
 
-        val run = gradle(dir, "mutationTest", "--refresh-dependencies", "--stacktrace")
+        val run = gradle(dir, "mutationTest", "--configuration-cache", "--refresh-dependencies", "--stacktrace")
         assertEquals(
             TaskOutcome.SUCCESS,
             run.task(":mutationTest")?.outcome,
@@ -75,7 +75,7 @@ class MutationTestSmokeTest {
         assertFalse(dryRun.output.contains(":mutationTest "), dryRun.output)
         assertFalse(dryRun.output.contains(":compileKomustKotlin "), dryRun.output)
 
-        val rerun = gradle(dir, "mutationTest", "--stacktrace")
+        val rerun = gradle(dir, "mutationTest", "--configuration-cache", "--stacktrace")
         assertEquals(TaskOutcome.UP_TO_DATE, rerun.task(":mutationTest")?.outcome, rerun.output)
         assertTrue(
             rerun.output.contains("komust: mutationTest is up-to-date — reports →") &&

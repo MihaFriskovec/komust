@@ -128,6 +128,7 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         }
         val upToDateNotice = target.tasks.register("komustMutationTestUpToDateNotice") { task ->
             task.description = "Shows where the existing komust reports are when mutationTest is up-to-date."
+            task.notCompatibleWithConfigurationCache("Reads the mutationTest task's execution state")
             task.onlyIf("mutationTest was up-to-date") { mutationTest.get().state.upToDate }
             task.doLast {
                 task.logger.lifecycle(
