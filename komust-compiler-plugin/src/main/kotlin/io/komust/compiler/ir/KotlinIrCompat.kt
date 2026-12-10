@@ -9,6 +9,7 @@ import io.komust.scope.AuthoredEdit
 import io.komust.scope.ProductionKotlinFilter
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
@@ -16,6 +17,7 @@ import org.jetbrains.kotlin.backend.common.IrElementTransformerVoidWithContext
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
+import org.jetbrains.kotlin.backend.jvm.lower.getFileClassInfo
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.cli.extensionsStorage
@@ -94,7 +96,6 @@ import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
-import org.jetbrains.kotlin.load.kotlin.PackagePartClassUtils
 import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
@@ -536,6 +537,7 @@ internal object KotlinIrCompat {
         diagnostics: PluginDiagnostics,
         config: OperatorConfig,
         scopeFilter: MutationScopeFilter,
+        sourceRoot: Path?,
     ): List<WovenMutant> {
         val mutantActive = pluginContext
             .referenceFunctions(CallableId(RUNTIME_PACKAGE, Name.identifier("mutantActive")))
@@ -549,7 +551,7 @@ internal object KotlinIrCompat {
             return emptyList()
         }
 
-        val weaver = MutationWeaver(pluginContext, diagnostics, config, scopeFilter, mutantActive)
+        val weaver = MutationWeaver(pluginContext, diagnostics, config, scopeFilter, mutantActive, sourceRoot)
         module.transformChildrenVoid(weaver)
         // The guard temporaries (`%→/` / `*→/`) are fresh IrVariables; re-anchor
         // every declaration's parent so later lowerings (const evaluation) don't
@@ -629,6 +631,7 @@ internal object KotlinIrCompat {
         private val config: OperatorConfig,
         private val scopeFilter: MutationScopeFilter,
         private val mutantActive: IrSimpleFunctionSymbol,
+        private val sourceRoot: Path?,
     ) : IrElementTransformerVoidWithContext() {
 
         val woven = mutableListOf<WovenMutant>()
@@ -638,6 +641,8 @@ internal object KotlinIrCompat {
         /** Per-`(line, col, token)` counter within the current file. */
         private val ordinals = HashMap<String, Int>()
 
+        private var sourcePath = ""
+
         /** 1-based source lines carrying a `// komust:ignore` marker in the current file. */
         private var ignoredLines: Set<Int> = emptySet()
 
@@ -646,9 +651,22 @@ internal object KotlinIrCompat {
 
         override fun visitFileNew(declaration: IrFile): IrFile {
             ordinals.clear()
+            val rawPath = filePath(declaration)
+            sourcePath = relativeSourcePath(rawPath)
             ignoredLines = readIgnoredLines(declaration)
             fileSuppressed = declaration.hasSuppressAnnotation()
             return super.visitFileNew(declaration)
+        }
+
+        private fun relativeSourcePath(rawPath: String): String {
+            val root = sourceRoot ?: return rawPath.replace(File.separatorChar, '/')
+            val path = try {
+                Path.of(rawPath).toAbsolutePath().normalize()
+            } catch (_: InvalidPathException) {
+                return rawPath.replace(File.separatorChar, '/')
+            }
+            val source = if (path.root == root.root) root.relativize(path) else path
+            return source.toString().replace(File.separatorChar, '/')
         }
 
         // --- Node visits ------------------------------------------------
@@ -1153,21 +1171,20 @@ internal object KotlinIrCompat {
             if (inConstOnlyContext()) return original
             val scopeOwner = currentScope?.scope?.scopeOwnerSymbol ?: return original
             val file = currentFile
-            val path = filePath(file)
             val (line, column) = lineColumn(file, original.startOffset)
             if (isSuppressed(line)) return original
             // Enclosing-symbol expansion (#30): a site is in scope only when its
             // nearest enclosing member declaration intersects a changed range.
             if (!scopeFilter.unfiltered && !enclosingSymbolInScope(file)) return original
 
-            val fileName = path.substringAfterLast('/')
+            val fileName = sourcePath.substringAfterLast('/')
             val enclosing = enclosingSymbol(file)
             var acc: IrExpression = original
             for (candidate in candidates.asReversed()) {
                 val positionKey = "$line:$column:${candidate.token}"
                 val ordinal = ordinals.merge(positionKey, 0) { existing, _ -> existing + 1 }!!
                 val mutant = WovenMutant(
-                    filePath = path,
+                    filePath = sourcePath,
                     fileName = fileName,
                     line = line,
                     column = column,
@@ -1226,7 +1243,7 @@ internal object KotlinIrCompat {
          */
         private fun enclosingSymbolInScope(file: IrFile): Boolean {
             val span = enclosingSymbolLineSpan(file) ?: return false
-            return scopeFilter.enclosesChange(filePath(file), span.first, span.second)
+            return scopeFilter.enclosesChange(sourcePath, span.first, span.second, allowPathSuffix = sourceRoot == null)
         }
 
         /**
@@ -1452,22 +1469,19 @@ internal object KotlinIrCompat {
         }
 
         /**
-         * The JVM binary name of the site's enclosing class, or the file-facade
-         * class (`Golden.kt` → `<pkg>.GoldenKt`) for a top-level declaration.
+         * The JVM binary name of the site's enclosing class or the file class
+         * that implements a top-level declaration.
          * Nested classes are joined with `$`, matching the runtime class name
          * the coverage index (ADR-0004) keys on.
          */
         private fun binaryClassName(enclosingClass: IrClass?, file: IrFile): String {
+            if (enclosingClass == null) return file.getFileClassInfo().fileClassFqName.asString()
             val packageName = file.packageFqName.asString()
-            val simpleName = if (enclosingClass == null) {
-                PackagePartClassUtils.getFilePartShortName(file.fileEntry.name.substringAfterLast('/'))
-            } else {
-                generateSequence(enclosingClass) { it.parentClassOrNull }
-                    .map { it.name.asString() }
-                    .toList()
-                    .asReversed()
-                    .joinToString("$")
-            }
+            val simpleName = generateSequence(enclosingClass) { it.parentClassOrNull }
+                .map { it.name.asString() }
+                .toList()
+                .asReversed()
+                .joinToString("$")
             return if (packageName.isEmpty()) simpleName else "$packageName.$simpleName"
         }
     }
@@ -1532,4 +1546,6 @@ internal class PluginDiagnostics(private val collector: MessageCollector) {
 
     /** A recoverable problem the user should see (e.g. a misconfigured classpath). */
     fun warn(message: String) = collector.report(CompilerMessageSeverity.WARNING, message)
+
+    fun error(message: String) = collector.report(CompilerMessageSeverity.ERROR, message)
 }

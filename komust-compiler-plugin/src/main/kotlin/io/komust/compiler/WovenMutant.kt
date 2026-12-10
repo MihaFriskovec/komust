@@ -1,5 +1,8 @@
 package io.komust.compiler
 
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets.UTF_8
+
 /**
  * A mutant the IR pass wove into the current compilation.
  *
@@ -28,11 +31,8 @@ package io.komust.compiler
  * is the human `original → mutated` rendering the engine's `survivors.json`
  * summary (#5) is built from.
  *
- * The globally-unique key is the tuple `(filePath, line, column, token,
- * ordinal)`; [id] renders it with the file **basename** for readability and
- * ordinals restart at 0 per `(position, token)` *within a file*, so [id] alone
- * is unique only across a source set with distinct basenames. Downstream
- * identity (#5) is expected to fold this into a content hash.
+ * The key includes the full [filePath], relative to the configured source
+ * root when available, so equal positions in same-named files stay distinct.
  */
 internal data class WovenMutant(
     val filePath: String,
@@ -62,5 +62,5 @@ internal data class WovenMutant(
     val endOffset: Int = startOffset,
 ) {
     /** The stable key string: `<file>:<line>:<col>:<token>#<ordinal>`. */
-    val id: String = "$fileName:$line:$column:$token#$ordinal"
+    val id: String = "${URLEncoder.encode(filePath, UTF_8).replace("%2F", "/")}:$line:$column:$token#$ordinal"
 }

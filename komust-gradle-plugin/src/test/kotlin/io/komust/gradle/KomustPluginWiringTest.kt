@@ -67,4 +67,17 @@ class KomustPluginWiringTest {
         assertEquals("komust-compiler-plugin", plugin.getPluginArtifact().artifactId)
         assertEquals("io.komust.compiler", plugin.getCompilerPluginId())
     }
+
+    @Test fun `test override keeps JUnit parameter signatures and encoded segment characters intact`() {
+        val template = "[engine:junit-jupiter]/[class:fixture.CalculationTest]/" +
+            "[test-template:pair(java.lang.String, int)]/[test-template-invocation:#1]"
+        val custom = "[engine:custom]/[case:comma,semi;equals=%5Bencoded%5D%2F%25]"
+        val path = "app/src/main/kotlin/fixture/Calc.kt"
+        val anotherPath = "app/src/main/kotlin/fixture/Foo[old.kt"
+
+        val (global, perFile) = parseTestsOverride("$template, $path=$custom;$template, $anotherPath=$template")
+
+        assertEquals(listOf(template), global)
+        assertEquals(mapOf(path to listOf(custom, template), anotherPath to listOf(template)), perFile)
+    }
 }

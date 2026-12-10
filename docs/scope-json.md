@@ -32,7 +32,7 @@ ADR-0005). The deferred CLI produces the identical file.
 | ----------------- | -------------------------------------------------------------------------------------------------------- |
 | `version`         | Integer, currently `1`. A reader **must reject** an unrecognised version rather than guess.               |
 | `files`           | Array, sorted ascending by `path`. `[]` is valid and means an **empty scope** — a clean, zero-mutant run. |
-| `files[].path`    | Repo-root-relative, `/`-separated POSIX path. The consumer resolves it against the repository root.       |
+| `files[].path`    | Repo-root-relative, `/`-separated POSIX path. Outside Git, Gradle resolves it against the build root.      |
 | `files[].wholeFile` | `true` ⇒ the entire file is in scope (new / untracked file, or a `--files` override later). Mutually exclusive with `ranges`. |
 | `files[].ranges`  | Non-empty array of `{ start, end }`, **1-based, inclusive**, sorted, non-overlapping, non-adjacent (merged). Present iff `wholeFile` is absent. |
 
@@ -68,12 +68,12 @@ Golden-file assertions on `scope.json` are appropriate (Testing Decisions, #23).
 
 ## Explicit overrides
 
-An explicit override **fully replaces** git — the git changeset is never
-consulted when one is present (ADR-0002). All three still normalise to the same
-`scope.json` shape above.
+An explicit override works without Git metadata. In a checkout, explicit source
+paths remain relative to the repository root. Outside Git they are relative to
+the Gradle build root.
 
 | Producer            | Effect                                                                                                                   |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `--files <globs>`   | Whole-file sugar. Every production Kotlin source under the repo that a pattern matches enters as `wholeFile`. Patterns match repo-root-relative `/`-separated paths and support `*` (within a segment), `**` (across segments) and `?`; a pattern with no `/` also matches by basename anywhere. The candidate list is a work-tree walk (`build` / `out` / `target` / `.gradle` / `generated` and dot-directories are not descended); git is not run. A pattern that matches nothing is a hard error. |
-| `--scope <file>`    | Precise line ranges read straight from an existing `scope.json`. Ranges pass through unchanged apart from re-normalisation (sorted, merged, path-sorted). A missing or malformed file is a hard error. |
+| `--files <globs>`   | Every production Kotlin source matching a pattern enters as `wholeFile`. Patterns support `*` within a segment, `**` across segments, and `?`. A pattern with no `/` also matches by basename anywhere. The filesystem walk skips build, generated, and hidden directories. A pattern that matches nothing is a hard error. |
+| `--scope <file>`    | Read precise line ranges from an existing scope document. Gradle resolves a relative document filename from the project that owns the task. Ranges are sorted and merged. A missing or malformed file is a hard error. |
 | `--since <ref>`     | Not a replacement for git — it swaps the ref the base merge-base is taken with. `--since HEAD` collapses to "working-tree changes only"; `--since <branch>` compares against that branch's divergence point. An unknown ref, or one with no common ancestor with `HEAD`, is a hard error. |

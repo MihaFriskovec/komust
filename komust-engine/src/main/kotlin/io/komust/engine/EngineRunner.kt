@@ -3,7 +3,6 @@ package io.komust.engine
 import io.komust.engine.coverage.CoveragePass
 import io.komust.engine.coverage.CoveragePassException
 import io.komust.engine.coverage.CoveragePassInput
-import io.komust.engine.coverage.CoveragePassResult
 import io.komust.engine.coverage.TestId
 import io.komust.engine.report.Counts
 import io.komust.engine.report.ReportBuilder
@@ -11,7 +10,6 @@ import io.komust.engine.report.ReportJson
 import io.komust.engine.report.ReportWriter
 import io.komust.engine.report.WrittenReport
 import io.komust.engine.sweep.Mutant
-import io.komust.engine.sweep.MutantSweep
 import io.komust.engine.sweep.SweepConfig
 import io.komust.engine.sweep.SweepResult
 import io.komust.engine.sweep.TestSelectionOverride
@@ -28,9 +26,7 @@ import kotlin.io.path.readText
  * JVM into [EngineMain] which calls this; the deferred CLI will call it the same
  * way.
  *
- * The sweep is the **forked worker pool** ([ForkedMutantSweep]) unless a
- * `--tests` override is configured — that lives only on the sequential
- * [MutantSweep] today (#36), so an overridden run scores in-process.
+ * The sweep uses the forked worker pool ([ForkedMutantSweep]).
  */
 public object EngineRunner {
 
@@ -51,20 +47,12 @@ public object EngineRunner {
             return Outcome.Aborted(e.message ?: "could not read the mutation manifest")
         }
 
-        val coverage = try {
-            CoveragePass(
-                CoveragePassInput(
-                    classesUnderTest = input.classesUnderTest.map(Path::of),
-                    testClassRoots = input.testClassRoots.map(Path::of),
-                ),
-            ).run()
+        val sweep = try {
+            if (parsed.mutants.isEmpty()) SweepResult(emptyList())
+            else sweep(input, parsed.mutants)
         } catch (e: CoveragePassException) {
             return Outcome.Aborted(e.message ?: e.toString())
         }
-
-        val sweep =
-            if (parsed.mutants.isEmpty()) SweepResult(emptyList())
-            else sweep(input, coverage, parsed.mutants)
 
         val report = ReportBuilder.build(
             descriptors = parsed.descriptors,
@@ -84,11 +72,14 @@ public object EngineRunner {
         return Outcome.Completed(written, report.run.counts)
     }
 
-    private fun sweep(input: EngineInput, coverage: CoveragePassResult, mutants: List<Mutant>): SweepResult {
+    private fun sweep(input: EngineInput, mutants: List<Mutant>): SweepResult {
+        val coverage = CoveragePass(
+            CoveragePassInput(
+                classesUnderTest = input.classesUnderTest.map(Path::of),
+                testClassRoots = input.testClassRoots.map(Path::of),
+            ),
+        ).run()
         val override = input.config.testOverride?.toOverride() ?: TestSelectionOverride.NONE
-        if (!override.isEmpty) {
-            return MutantSweep(coverage, testSelection = override).sweep(mutants)
-        }
         val config = SweepConfig(
             workerCount = input.config.workers.coerceAtLeast(1),
             timeoutPolicy = TimeoutPolicy(factor = input.config.timeoutFactor),
@@ -98,6 +89,7 @@ public object EngineRunner {
             workerClasspath = input.workerClasspath.map(Path::of),
             reloadableRoots = input.reloadableRoots.map(Path::of),
             config = config,
+            testSelection = override,
         ).sweep(mutants)
     }
 

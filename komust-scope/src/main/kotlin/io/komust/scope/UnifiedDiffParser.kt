@@ -30,6 +30,7 @@ internal object UnifiedDiffParser {
 
         var path: String? = null
         var isNewFile = false
+        var inHunks = false
         var ranges = mutableListOf<LineRange>()
 
         fun flush() {
@@ -43,20 +44,22 @@ internal object UnifiedDiffParser {
                     flush()
                     path = null
                     isNewFile = false
+                    inHunks = false
                     ranges = mutableListOf()
                 }
 
-                line.startsWith("--- ") -> {
+                !inHunks && line.startsWith("--- ") -> {
                     isNewFile = line.substring(4).trim() == "/dev/null"
                 }
 
-                line.startsWith("+++ ") -> {
+                !inHunks && line.startsWith("+++ ") -> {
                     val raw = line.substring(4).trim()
                     path = if (raw == "/dev/null") null else stripPrefix(raw)
                 }
 
                 line.startsWith("@@ ") -> {
                     val match = HUNK_HEADER.find(line) ?: continue
+                    inHunks = true
                     val start = match.groupValues[1].toInt()
                     val count = match.groupValues[2].let { if (it.isEmpty()) 1 else it.toInt() }
                     ranges += if (count == 0) {
@@ -73,7 +76,7 @@ internal object UnifiedDiffParser {
     }
 
     /**
-     * Strip the `a/` or `b/` diff prefix and unquote a C-quoted path (git quotes
+     * Strip the `b/` diff prefix and unquote a C-quoted path (git quotes
      * paths containing unusual bytes when `core.quotePath` is on).
      */
     private fun stripPrefix(raw: String): String {
@@ -82,7 +85,7 @@ internal object UnifiedDiffParser {
         } else {
             raw
         }
-        return unquoted.removePrefix("a/").removePrefix("b/")
+        return unquoted.removePrefix("b/")
     }
 
     private fun unquoteCString(s: String): String {

@@ -36,8 +36,8 @@ data class ScopeConfig(
  *
  * The explicit-override producers — `--files` (whole-file sugar), `--scope`
  * (precise line ranges), `--since` (a different git base ref) — are selected by
- * the [ScopeSpec] handed to [resolve] / [resolveAndWrite]. An explicit override
- * **fully replaces** git; git is never consulted when one is present.
+ * the [ScopeSpec] handed to [resolve] / [resolveAndWrite]. Explicit overrides
+ * work without a Git checkout.
  *
  * Build-tool-free by design so the Gradle plugin and the deferred CLI drive the
  * identical logic — typically through [resolveAndWrite], which also emits
@@ -48,16 +48,13 @@ class ScopeResolver(private val config: ScopeConfig = ScopeConfig()) {
     /**
      * Resolve the Mutation Scope for [spec].
      *
-     * @param dirInRepo any directory inside the target git work tree; the repo
-     *   root is discovered from it and every resolved path is relative to that
-     *   root.
-     * @throws ScopeResolutionException if git is unavailable, [dirInRepo] is not
-     *   a work tree, the base ref cannot be determined, a `--files` pattern
-     *   matches nothing, or a `--scope` document is missing or malformed. An
-     *   empty git changeset is **not** an error — it returns [MutationScope.EMPTY].
+     * Git-derived scope requires a work tree and a base ref. Explicit file
+     * patterns use the work-tree root when available, or [dirInRepo].
      */
-    fun resolve(dirInRepo: Path, spec: ScopeSpec): MutationScope =
-        resolveForSpec(repositoryRoot(dirInRepo), spec)
+    fun resolve(dirInRepo: Path, spec: ScopeSpec): MutationScope = when (spec) {
+        is ScopeSpec.ScopeFile -> readScopeDocument(spec.path)
+        else -> resolveForSpec(scopeRoot(dirInRepo, spec, dirInRepo), spec)
+    }
 
     /**
      * Resolve the Mutation Scope for [spec] and write it to [scopeJson]
@@ -70,12 +67,31 @@ class ScopeResolver(private val config: ScopeConfig = ScopeConfig()) {
         dirInRepo: Path,
         spec: ScopeSpec,
         scopeJson: Path? = null,
+    ): MutationScope = resolveAndWrite(dirInRepo, spec, scopeJson, fallbackRoot = dirInRepo)
+
+    /**
+     * Resolve scope with a build root for explicit overrides outside a work
+     * tree. A scope document with an explicit output path needs no root lookup.
+     */
+    fun resolveAndWrite(
+        dirInRepo: Path,
+        spec: ScopeSpec,
+        scopeJson: Path?,
+        fallbackRoot: Path,
     ): MutationScope {
-        val root = repositoryRoot(dirInRepo)
+        val root = if (spec is ScopeSpec.ScopeFile && scopeJson != null) fallbackRoot
+            else scopeRoot(dirInRepo, spec, fallbackRoot)
         val scope = resolveForSpec(root, spec)
         ScopeJson.write(scope, scopeJson ?: root.resolve("build/komust/scope.json"))
         return scope
     }
+
+    private fun scopeRoot(dirInRepo: Path, spec: ScopeSpec, fallbackRoot: Path): Path =
+        if (spec is ScopeSpec.Git) repositoryRoot(dirInRepo) else try {
+            repositoryRoot(dirInRepo)
+        } catch (_: ScopeResolutionException) {
+            fallbackRoot
+        }
 
     private fun resolveForSpec(root: Path, spec: ScopeSpec): MutationScope =
         when (spec) {
@@ -114,7 +130,9 @@ class ScopeResolver(private val config: ScopeConfig = ScopeConfig()) {
         //                    safely: delete (dropped) + add (whole file).
         val diff = git.runOrThrow(
             "-c", "core.quotePath=false",
-            "diff", "--no-color", "--unified=0", "--diff-filter=d", "--find-renames",
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0",
+            "--inter-hunk-context=0", "--diff-filter=d", "--find-renames",
+            "--src-prefix=a/", "--dst-prefix=b/",
             base, "--", "*.kt",
         )
         for (file in UnifiedDiffParser.parse(diff)) {
@@ -191,8 +209,8 @@ class ScopeResolver(private val config: ScopeConfig = ScopeConfig()) {
 
     /**
      * `--files <globs>`: every production Kotlin source under [root] that any
-     * pattern matches enters whole. Git is not consulted — the candidate list
-     * is a work-tree walk. A pattern matching nothing is an error.
+     * pattern matches enters whole. The candidate list is a filesystem walk.
+     * A pattern matching nothing is an error.
      */
     private fun resolveFiles(root: Path, globs: List<String>): MutationScope {
         val candidates = productionKotlinFilesUnder(root)

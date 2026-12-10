@@ -30,7 +30,7 @@ report order.
   },
   "mutants": [
     {
-      "id": "Calc.kt:4:40:ARITH_PLUS_TO_MINUS#0",
+      "id": "src/main/kotlin/fixture/Calc.kt:4:40:ARITH_PLUS_TO_MINUS#0",
       "status": "SURVIVED",
       "location": { "path": "src/main/kotlin/fixture/Calc.kt", "startLine": 4, "endLine": 4 },
       "operator": "arithmetic",
@@ -55,6 +55,7 @@ report order.
 | `run.operators`          | Operator slugs that produced ≥ 1 mutant, ascending.                                             |
 | `run.counts`             | `total == killed + survived + noCoverage + timeout`. There is **no mutation-score field** — score reporting / thresholds / CI gating are out of v1 (spec #23). A consumer derives a ratio from `counts` if it wants one. |
 | `mutants`                | **Sorted by `(location.path, location.startLine, id)`.** Same order as `survivors.json`.        |
+| `mutants[].id`           | Opaque activation ID. Komust includes the source path so matching positions in files with the same name have distinct IDs. |
 | `mutants[].status`       | `SURVIVED \| KILLED \| NO_COVERAGE \| TIMEOUT`. `NO_COVERAGE` is its own category, never folded into `SURVIVED`. `TIMEOUT` counts as killed for scoring but is reported distinctly. The v1 in-process sweep produces the first three; `TIMEOUT` arrives with the forked worker pool (#34) with no schema change. |
 | `mutants[].location`     | `path` is repo-root-relative, `/`-separated. `startLine`/`endLine` 1-based inclusive. `startColumn`/`endColumn` are **spike-gated on #2** — omitted until the IR pass emits reliable spans (an additive change when they land). |
 | `mutants[].original` / `mutated` | The construct as written and what the operator rewrote it to (e.g. `+` → `-`).           |
@@ -74,7 +75,7 @@ are omitted, never emitted as `"x": null`.
   "schemaVersion": "1.0.0",
   "survivors": [
     {
-      "id": "Calc.kt:4:40:ARITH_PLUS_TO_MINUS#0",
+      "id": "src/main/kotlin/fixture/Calc.kt:4:40:ARITH_PLUS_TO_MINUS#0",
       "location": { "path": "src/main/kotlin/fixture/Calc.kt", "startLine": 4, "endLine": 4 },
       "operator": "arithmetic",
       "original": "+",
@@ -86,7 +87,7 @@ are omitted, never emitted as `"x": null`.
   ],
   "noCoverage": [
     {
-      "id": "Calc.kt:6:40:ARITH_TIMES_TO_DIV#0",
+      "id": "src/main/kotlin/fixture/Calc.kt:6:40:ARITH_TIMES_TO_DIV#0",
       "location": { "path": "src/main/kotlin/fixture/Calc.kt", "startLine": 6, "endLine": 6 },
       "operator": "arithmetic",
       "original": "*",

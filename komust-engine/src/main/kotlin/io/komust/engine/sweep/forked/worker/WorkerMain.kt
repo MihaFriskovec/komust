@@ -5,6 +5,7 @@ import io.komust.engine.sweep.CoveringTestOutcome
 import io.komust.engine.sweep.JUnitPlatformCoveringTestRunner
 import io.komust.engine.sweep.MutantSwitchHandle
 import io.komust.engine.sweep.TestVerdict
+import io.komust.engine.sweep.UnknownPinnedTestException
 import io.komust.engine.sweep.UnresolvableCoveringTestException
 import io.komust.engine.sweep.forked.CoveringTestSpec
 import io.komust.engine.sweep.forked.KillKind
@@ -12,10 +13,12 @@ import io.komust.engine.sweep.forked.MutantOutcome
 import io.komust.engine.sweep.forked.WorkItem
 import io.komust.engine.sweep.forked.WorkerMessage
 import io.komust.engine.sweep.forked.WorkerProtocol
+import io.komust.engine.sweep.forked.killDescendants
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.PrintStream
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
@@ -44,6 +47,7 @@ public object WorkerMain {
 
     /** `File.pathSeparator`-joined code-under-test + test-class roots to reload per mutant. */
     public const val PROP_RELOADABLE_ROOTS: String = "komust.worker.reloadableRoots"
+    internal const val PROP_PROTOCOL_OUTPUT: String = "komust.worker.protocolOutput"
 
     // The controller keys off the START/RESULT stream, not the exit code; these
     // just make a recycled worker's exit legible in a stderr log.
@@ -52,11 +56,10 @@ public object WorkerMain {
 
     @JvmStatic
     public fun main(args: Array<String>) {
-        // Take exclusive ownership of the real stdout for the protocol stream and
-        // push anything the code under test prints onto stderr, which the
-        // controller passes through for debugging. The MARKER prefix is a second
-        // line of defence.
-        val protocol = PrintStream(FileOutputStream(FileDescriptor.out), true)
+        val output = System.getProperty(PROP_PROTOCOL_OUTPUT)
+            ?.let { Files.newOutputStream(Path.of(it)) }
+            ?: FileOutputStream(FileDescriptor.out)
+        val protocol = PrintStream(output, true, Charsets.UTF_8)
         System.setOut(System.err)
 
         val reloadableRoots = System.getProperty(PROP_RELOADABLE_ROOTS)
@@ -72,7 +75,12 @@ public object WorkerMain {
             if (line.isBlank()) return@forEach
             worker.score(WorkerProtocol.json.decodeFromString(WorkItem.serializer(), line))
         }
-        exitProcess(0)
+        exit(0)
+    }
+
+    private fun exit(code: Int): Nothing {
+        runCatching { ProcessHandle.current().killDescendants() }
+        exitProcess(code)
     }
 
     private class Worker(
@@ -94,8 +102,9 @@ public object WorkerMain {
                 try {
                     emit(runCovering(item, loader))
                 } catch (e: UnresolvableCoveringTestException) {
-                    emit(WorkerMessage.Fatal(e.message ?: "unresolvable covering test"))
-                    exitProcess(1)
+                    val failure = if (item.pinned) UnknownPinnedTestException(e.test) else e
+                    emit(WorkerMessage.Fatal(failure.message ?: "unresolvable covering test"))
+                    exit(1)
                 } finally {
                     switch.clear()
                 }
@@ -124,6 +133,7 @@ public object WorkerMain {
         }
 
         private fun halt(code: Int): Nothing {
+            runCatching { ProcessHandle.current().killDescendants() }
             Runtime.getRuntime().halt(code)
             error("unreachable")
         }

@@ -23,7 +23,6 @@ instruction sized for an AI agent's context window.
 - **14 mutation operators** — 11 default, 3 experimental (see [Operators](#operators))
 - **Coverage-mapped test selection** — per-mutant, only the tests that cover the mutated line run
 - **Forked worker pool** — parallel mutant execution with process isolation and hang-kill timeouts
-- **Incremental cache** — reuses prior results when source, tests, and config haven't changed
 - **AI-native output** — `survivors.json` is structured for agent consumption; `report.json` is the lossless record
 
 ## Quick start
@@ -100,7 +99,6 @@ komust {
     baseRef.set("origin/main")       // git diff base ref (default: origin/main)
     workers.set(4)                   // forked worker count (default: available processors)
     timeoutFactor.set(3.0)           // per-test timeout multiplier (default: 3.0)
-    cache.set(true)                  // cross-run result cache (default: true)
 
     operators {
         experimental.set(false)      // enable experimental operator tier (default: false)
@@ -127,7 +125,14 @@ Per-run overrides on the `mutationTest` task:
 | `--all` | Mutate the whole project instead of only changed files |
 | `--since <ref>` | Override the git base ref |
 | `--files <globs>` | Comma-separated path globs to mutate |
-| `--no-cache` | Bypass the incremental cache |
+| `--tests <overrides>` | Pin legacy tests by JUnit unique ID. Use commas between overrides and `repo/path.kt=id;id` to pin tests for one file. |
+| `--no-cache` | Bypass verdict reuse for a verified campaign |
+
+When Gradle runs the legacy mutation task, the engine executes a fresh sweep
+using the Java launcher configured on the project's `test` task. For test
+launchers older than Java 21, the engine uses the Gradle daemon's JVM.
+The `cache` DSL property is accepted for compatibility and has no effect on the
+legacy sweep.
 
 ## Operators
 

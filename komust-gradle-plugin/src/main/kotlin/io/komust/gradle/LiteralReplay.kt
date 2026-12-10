@@ -107,7 +107,7 @@ internal class ReplayBaselineException(message: String, val cutoff: String? = nu
 
 internal data class ReplayTestPriority(val taskPath: String, val pattern: String)
 
-internal class ReplayTimeoutException(stage: ReplayStage, val taskPath: String, seconds: Int) :
+internal class ReplayTimeoutException(val stage: ReplayStage, val taskPath: String, seconds: Int) :
     GradleException("Literal replay timed out after ${seconds}s in ${stage.label} $taskPath.")
 
 internal data class ReplayInputs(val source: String, val fingerprint: String, val wrapper: String)

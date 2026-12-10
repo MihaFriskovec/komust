@@ -7,14 +7,20 @@ then inventories the plugin marker and four implementation coordinates. Every
 file in each coordinate/version directory is bound by filename, byte size, and
 SHA-256.
 
+Stage from a clean Git worktree with the candidate version committed. Staging
+checks for tracked changes and untracked files before building the artifacts.
+The manifest records the commit used for staging.
+
 Run the verifier against the staged repository:
 
 ```shell
 ./gradlew verifyQualificationManifest
 ```
 
-To compare the same manifest with a downloaded production repository tree, pass
-its project-relative directory:
+Keep the generated manifest at `build/qualification/qualification-manifest.json`.
+To compare it with a downloaded production repository tree, pass the repository's
+project-relative directory. Production verification reads the saved manifest and
+requires it to exist.
 
 ```shell
 ./gradlew verifyQualificationManifest -PqualificationRepository=production-repository

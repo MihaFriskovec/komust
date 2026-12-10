@@ -19,8 +19,8 @@ import java.nio.file.Path
  *    through (the agent's deterministic path).
  *
  * **Precedence is structural.** An explicit override ([Files] / [ScopeFile])
- * *fully replaces* git — git is never consulted when one is present (ADR-0002).
- * Because the overrides and the git default are distinct variants of this
+ * replaces the Git changeset (ADR-0002). Because the overrides and the Git
+ * default are distinct variants of this
  * sealed type, "an override plus git" is unrepresentable: the caller resolves
  * the conflict before it gets here.
  */
@@ -40,11 +40,11 @@ sealed interface ScopeSpec {
     /**
      * `--files <globs>`: every matched production Kotlin source enters **whole**.
      *
-     * Globs are matched against repo-root-relative, `/`-separated paths and
+     * Globs are matched against root-relative, `/`-separated paths and
      * support `*` (within one segment), `**` (across segments) and `?`. A bare
      * pattern with no `/` also matches by basename anywhere in the tree
-     * (`--files Foo.kt`). Git is not consulted — the file list comes from
-     * walking the work tree. A pattern that matches nothing is an error (a
+     * (`--files Foo.kt`). The file list comes from a filesystem walk, using the
+     * Git root when available. A pattern that matches nothing is an error (a
      * typo should not silently produce an empty scope).
      */
     data class Files(val globs: List<String>) : ScopeSpec {

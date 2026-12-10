@@ -80,9 +80,6 @@ public class CoveragePass(
         launcher.execute(request, coverage, summary)
 
         val stats = summary.summary
-        if (stats.testsFoundCount == 0L && stats.containersFailedCount == 0L) {
-            throw EmptyTestSuiteException(input.testClassRoots)
-        }
         if (stats.failures.isNotEmpty() || stats.containersFailedCount > 0L) {
             throw RedBaselineException(
                 failures = stats.failures.map {
@@ -93,6 +90,9 @@ public class CoveragePass(
                 },
                 containersFailed = stats.containersFailedCount.toInt(),
             )
+        }
+        if (stats.testsSucceededCount == 0L) {
+            throw EmptyTestSuiteException(input.testClassRoots)
         }
 
         return CoveragePassResult(buildIndex(coverage), coverage.executions())

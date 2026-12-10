@@ -12,7 +12,6 @@ import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.TaskAction
 import org.gradle.work.DisableCachingByDefault
-import java.nio.file.Path
 
 /**
  * Resolves the **Mutation Scope** (ADR-0002) and writes `build/komust/scope.json`
@@ -29,6 +28,11 @@ import java.nio.file.Path
  */
 @DisableCachingByDefault(because = "Resolves scope from the live git working tree; output is cheap to recompute and not a cache-worthy function of declared inputs")
 public abstract class KomustResolveScopeTask : DefaultTask() {
+
+    init {
+        // The working tree, Git refs, or an external scope document can change independently of the options.
+        outputs.upToDateWhen { false }
+    }
 
     @get:Input @get:Optional
     public abstract val allScope: Property<Boolean>
@@ -48,6 +52,9 @@ public abstract class KomustResolveScopeTask : DefaultTask() {
 
     @get:Internal
     public abstract val projectDirectory: DirectoryProperty
+
+    @get:Internal
+    internal abstract val fallbackRootDirectory: DirectoryProperty
 
     @get:OutputFile
     public abstract val scopeJson: RegularFileProperty
@@ -72,14 +79,16 @@ public abstract class KomustResolveScopeTask : DefaultTask() {
             return
         }
 
-        val scope = ScopeResolver().resolveAndWrite(root, spec, json.toPath())
+        val scope = ScopeResolver().resolveAndWrite(
+            root, spec, json.toPath(), fallbackRootDirectory.getOrElse(projectDirectory.get()).asFile.toPath(),
+        )
         scopeMode.get().asFile.writeText("scoped")
         logger.lifecycle("komust: mutation scope — ${scope.files.size} changed production file(s)")
     }
 
     private fun scopeSpec(): ScopeSpec? {
         if (allScope.getOrElse(false)) return null
-        scopeDocument.orNull?.let { return ScopeSpec.ScopeFile(Path.of(it)) }
+        scopeDocument.orNull?.let { return ScopeSpec.ScopeFile(projectDirectory.get().asFile.toPath().resolve(it)) }
         files.orNull?.let { raw ->
             val globs = raw.split(',').map(String::trim).filter(String::isNotEmpty)
             if (globs.isNotEmpty()) return ScopeSpec.Files(globs)

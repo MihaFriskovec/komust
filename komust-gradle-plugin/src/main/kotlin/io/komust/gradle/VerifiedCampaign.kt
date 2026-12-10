@@ -19,7 +19,7 @@ private val testPath = Regex("(:[A-Za-z0-9_][A-Za-z0-9_.-]*)+")
 
 internal fun MutationTestTask.runVerifiedCampaign() {
     val output = outputDirectory.get().asFile.toPath()
-    val report = output.resolve("verified-report.json")
+    val report = output.resolve(MutationTestTask.VERIFIED_REPORT)
     if (!verifiedRoot.isPresent || !verifiedStandalone.get()) {
         val reason = "Verified mutation testing requires a standalone Kotlin/JVM Gradle build."
         writeCampaignReport(report, verifiedTestTasks.get(), emptyList(), complete = false,
@@ -40,7 +40,7 @@ internal fun MutationTestTask.runVerifiedCampaign() {
     val root = verifiedRoot.get().asFile.canonicalFile.toPath()
     val outputs = verifiedBuildOutputs.get().map { Path.of(it).toFile().canonicalFile.toPath() }.toSet()
     val cache = if (reuseEnabled) ReplayVerdictReuse(output.resolve("verdict-cache")) else null
-    val catalog = verifiedCatalog.get().asFile.toPath()
+    val catalog = verifiedCatalog.singleFile.toPath()
     val findings = mutableListOf<JsonObject>()
     val authored = if (Files.isRegularFile(catalog)) AuthoredCatalog.read(catalog).edits else emptyList()
     if (verifiedReachSite.isPresent && authored.size != 1) {
@@ -48,9 +48,10 @@ internal fun MutationTestTask.runVerifiedCampaign() {
     }
     var completeCampaign = true
     writeCampaignReport(report, tasks, findings, authored.isEmpty())
+    val repository by lazy { replayRepository(root) }
     for (site in authored) {
         val id = site.id
-        val edit = readAuthoredReplayEdit(catalog, id, root)
+        val edit = site.toReplayEdit(root, repository)
         val scratch = Files.createTempDirectory("komust-verified-replay-")
         val runs = mutableListOf<ReplayRun>()
         var inputs: ReplayInputs? = null
@@ -70,7 +71,7 @@ internal fun MutationTestTask.runVerifiedCampaign() {
             ).replay(edit, { inputs = it }, runs::add)
         } catch (failure: Exception) {
             stopped = failure
-            if (failure !is ReplayTimeoutException) throw failure
+            if (failure !is ReplayTimeoutException || failure.stage == ReplayStage.ORIGINAL) throw failure
         } finally {
             val interrupted = Thread.interrupted()
             try {

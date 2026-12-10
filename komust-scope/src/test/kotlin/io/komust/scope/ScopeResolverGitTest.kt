@@ -47,6 +47,36 @@ class ScopeResolverGitTest {
     }
 
     @Test
+    fun `diff prefix settings do not change the resolved path`() {
+        val fixture = GitFixture.create(mapOf(fooKt to original))
+        fixture.write(fooKt, original.replace("fun b(): Int = 2", "fun b(): Int = 22"))
+
+        fixture.git("config", "diff.mnemonicPrefix", "true")
+        assertEquals(listOf(LineRange(5, 5)), fixture.resolveScope().ranges(fooKt))
+
+        fixture.git("config", "diff.noPrefix", "true")
+        assertEquals(listOf(LineRange(5, 5)), fixture.resolveScope().ranges(fooKt))
+    }
+
+    @Test
+    fun `raw string changes resembling diff headers keep the file and range`() {
+        val source = "val banner = \"\"\"\n-- /dev/null\n\"\"\"\n"
+        val fixture = GitFixture.create(mapOf(fooKt to source))
+        fixture.write(fooKt, source.replace("-- /dev/null", "++ ignored.kt"))
+
+        assertEquals(listOf(LineRange(2, 2)), fixture.resolveScope().ranges(fooKt))
+    }
+
+    @Test
+    fun `configured inter hunk context does not scope unchanged lines`() {
+        val fixture = GitFixture.create(mapOf(fooKt to original))
+        fixture.git("config", "diff.interHunkContext", "1")
+        fixture.write(fooKt, original.replace("= 1", "= 11").replace("= 3", "= 33"))
+
+        assertEquals(listOf(LineRange(4, 4), LineRange(6, 6)), fixture.resolveScope().ranges(fooKt))
+    }
+
+    @Test
     fun `staged and unstaged edits both count`() {
         val fixture = GitFixture.create(mapOf(fooKt to original))
         fixture.checkoutNewBranch("feature")

@@ -8,6 +8,7 @@ import io.komust.engine.sweep.MutantResult
 import io.komust.engine.sweep.MutantSweep
 import io.komust.engine.sweep.SweepConfig
 import io.komust.engine.sweep.SweepResult
+import io.komust.engine.sweep.TestSelectionOverride
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
@@ -52,6 +53,7 @@ public class ForkedMutantSweep internal constructor(
     private val config: SweepConfig,
     private val clock: () -> Long,
     private val watchdogInterval: Duration,
+    private val testSelection: TestSelectionOverride = TestSelectionOverride.NONE,
 ) {
 
     public companion object {
@@ -72,12 +74,24 @@ public class ForkedMutantSweep internal constructor(
             reloadableRoots: List<Path>,
             config: SweepConfig = SweepConfig(),
             jvmArgs: List<String> = emptyList(),
+        ): ForkedMutantSweep = forking(
+            coveragePass, workerClasspath, reloadableRoots, config, jvmArgs, TestSelectionOverride.NONE,
+        )
+
+        internal fun forking(
+            coveragePass: CoveragePassResult,
+            workerClasspath: List<Path>,
+            reloadableRoots: List<Path>,
+            config: SweepConfig,
+            jvmArgs: List<String> = emptyList(),
+            testSelection: TestSelectionOverride,
         ): ForkedMutantSweep = ForkedMutantSweep(
             coveragePass = coveragePass,
             launcher = ProcessWorkerLauncher(workerClasspath, reloadableRoots, jvmArgs),
             config = config,
             clock = System::nanoTime,
             watchdogInterval = 250.milliseconds,
+            testSelection = testSelection,
         )
     }
 
@@ -96,17 +110,19 @@ public class ForkedMutantSweep internal constructor(
     /** Score every mutant in [mutants] across the worker pool, returning results in the order given. */
     public fun sweep(mutants: List<Mutant>): SweepResult {
         val plans = mutants.associate { m ->
-            val ordered = CoveringTestSelection.select(coveragePass, m)
-            m.id to MutantPlan(m, ordered, workItemFor(m.id, ordered))
+            val pinned = testSelection.testsFor(m)
+            val ordered = CoveringTestSelection.select(coveragePass, m, pinned)
+            m.id to MutantPlan(m, ordered, workItemFor(m.id, ordered, pinned != null))
         }
         val run = Run(plans)
         run.execute()
         return SweepResult(mutants.map { run.results.getValue(it.id) })
     }
 
-    private fun workItemFor(mutantId: String, ordered: List<TestId>) = WorkItem(
+    private fun workItemFor(mutantId: String, ordered: List<TestId>, pinned: Boolean) = WorkItem(
         mutantId = mutantId,
         tests = ordered.map { CoveringTestSpec(it.uniqueId, config.timeoutPolicy.budgetFor(coveragePass.timing(it)).inWholeMilliseconds.coerceAtLeast(1)) },
+        pinned = pinned,
     )
 
     /** One `sweep(...)` call's mutable state and event loop. Confined to the calling thread bar [deadlines]. */

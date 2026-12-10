@@ -46,6 +46,7 @@ object FixtureCompiler {
         scopeJson: String? = null,
         scopeOptionValue: String? = null,
         writeManifest: Boolean = false,
+        manifestDestination: File? = null,
     ): Compiled {
         require(scopeJson == null || scopeOptionValue == null) {
             "pass at most one of scopeJson / scopeOptionValue"
@@ -58,7 +59,7 @@ object FixtureCompiler {
             inheritClassPath = false
             jvmTarget = "21"
             messageOutputStream = System.out
-            if (writeManifest) manifestFile = workingDir.resolve("mutants.json")
+            manifestFile = manifestDestination ?: workingDir.resolve("mutants.json").takeIf { writeManifest }
             if (withPlugin) {
                 // komust first, then any test-only inspector — registration order
                 // is IR-extension order, so an inspector sees the woven tree.

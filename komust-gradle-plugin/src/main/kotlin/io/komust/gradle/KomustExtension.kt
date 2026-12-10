@@ -35,7 +35,7 @@ public abstract class KomustExtension @Inject constructor(objects: ObjectFactory
     /** Baseline-relative per-test timeout multiplier (#7). */
     public abstract val timeoutFactor: Property<Double>
 
-    /** Use the cross-run mutant-result cache (#10); `--no-cache` bypasses it per run. */
+    /** Retained for compatibility. The legacy engine always executes a fresh sweep. */
     public abstract val cache: Property<Boolean>
 
     /**

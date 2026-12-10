@@ -14,15 +14,11 @@ import kotlin.time.Duration.Companion.nanoseconds
  * The JaCoCo probe counters are one global set per JVM, so the listener slices
  * that stream at every start/finish boundary via [CoverageAgent.captureAndReset]:
  *
- *  - **Container** boundaries carry setup/teardown coverage. On a container's
- *    `executionStarted` the counters are grabbed (crediting the enclosing scope
- *    with anything since the last boundary) and a fresh setup buffer is pushed;
- *    on its `executionStarted` a leaf test first grabs the counters into its
- *    parent container's buffer — that is where a `@BeforeAll` lands.
- *  - **Leaf test** coverage is what accumulates between its `executionStarted`
- *    and `executionFinished`. Its final coverage is that slice **merged with
- *    every ancestor container's setup buffer**, so production code reached only
- *    from `@BeforeAll` is credited to every test of that class rather than lost.
+ *  - **Container** setup is captured once, when its first child starts. This
+ *    captures `@BeforeAll` for every descendant, including nested tests.
+ *  - **Leaf test** coverage combines its own execution and ancestor setup.
+ *    Between siblings, pre-start coverage (such as test instance preparation)
+ *    belongs to the entering node rather than accumulating in the parent.
  *
  * `@AfterAll`-only coverage (captured after the last child finishes) has no leaf
  * to attribute to and is dropped — an accepted v1 edge (ADR-0004 §Consequences).
@@ -32,13 +28,24 @@ import kotlin.time.Duration.Companion.nanoseconds
  */
 public class PerTestCoverageListener(private val agent: CoverageAgent) : TestExecutionListener {
 
-    private data class Pending(val startNanos: Long, val displayName: String)
+    private data class Pending(val startNanos: Long, val displayName: String, val preparation: ByteArray?)
+
+    private class ContainerSetup(val preparation: ByteArray?) {
+        var beforeFirstChild: ByteArray? = null
+            private set
+
+        fun beforeChild(chunk: ByteArray): ByteArray? {
+            if (beforeFirstChild != null) return chunk
+            beforeFirstChild = chunk
+            return null
+        }
+    }
 
     private val pending = ConcurrentHashMap<TestId, Pending>()
     private val lock = Any()
 
-    /** Each active container's accumulated setup-coverage chunks, outermost first. */
-    private val containerStack = ArrayDeque<MutableList<ByteArray>>()
+    /** Each active container's setup, outermost first. */
+    private val containerStack = ArrayDeque<ContainerSetup>()
 
     /** Per leaf test: its own slice plus every ancestor container's setup chunks. */
     private val coverageChunks = LinkedHashMap<TestId, List<ByteArray>>()
@@ -49,16 +56,16 @@ public class PerTestCoverageListener(private val agent: CoverageAgent) : TestExe
             testIdentifier.isContainer -> {
                 val beforeThisContainer = agent.captureAndReset()
                 synchronized(lock) {
-                    containerStack.lastOrNull()?.add(beforeThisContainer)
-                    containerStack.addLast(mutableListOf())
+                    val preparation = containerStack.lastOrNull()?.beforeChild(beforeThisContainer)
+                    containerStack.addLast(ContainerSetup(preparation))
                 }
             }
 
             testIdentifier.isTest -> {
-                val setup = agent.captureAndReset()
-                synchronized(lock) { containerStack.lastOrNull()?.add(setup) }
+                val beforeThisTest = agent.captureAndReset()
+                val preparation = synchronized(lock) { containerStack.lastOrNull()?.beforeChild(beforeThisTest) }
                 pending[testIdentifier.toTestId()] =
-                    Pending(System.nanoTime(), testIdentifier.displayName)
+                    Pending(System.nanoTime(), testIdentifier.displayName, preparation)
             }
         }
     }
@@ -69,11 +76,8 @@ public class PerTestCoverageListener(private val agent: CoverageAgent) : TestExe
     ) {
         when {
             testIdentifier.isContainer -> {
-                val trailing = agent.captureAndReset() // @AfterAll etc. — no leaf to credit
-                synchronized(lock) {
-                    containerStack.removeLastOrNull()
-                    containerStack.lastOrNull()?.add(trailing)
-                }
+                agent.captureAndReset() // @AfterAll etc. — no leaf to credit
+                synchronized(lock) { containerStack.removeLastOrNull() }
             }
 
             testIdentifier.isTest -> {
@@ -87,7 +91,11 @@ public class PerTestCoverageListener(private val agent: CoverageAgent) : TestExe
                 synchronized(lock) {
                     val merged = ArrayList<ByteArray>()
                     merged += own
-                    containerStack.forEach { merged += it }
+                    started?.preparation?.let { merged += it }
+                    containerStack.forEach { setup ->
+                        setup.preparation?.let { merged += it }
+                        setup.beforeFirstChild?.let { merged += it }
+                    }
                     coverageChunks[id] = merged
                     executions += TestExecution(
                         id = id,

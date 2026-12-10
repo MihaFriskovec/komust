@@ -7,7 +7,11 @@ import org.gradle.api.attributes.Category
 import org.gradle.api.attributes.Usage
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSet
+import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.api.tasks.testing.Test
+import org.gradle.jvm.toolchain.JavaLauncher
+import org.gradle.jvm.toolchain.JavaToolchainService
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -100,6 +104,7 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.group = GROUP
             task.description = "Resolves the komust Mutation Scope (git diff) and writes scope.json."
             task.projectDirectory.set(target.layout.projectDirectory)
+            task.fallbackRootDirectory.set(target.rootProject.layout.projectDirectory)
             task.baseRef.set(extension.baseRef)
             task.scopeJson.set(komustDir.map { it.file("scope.json") })
             task.scopeMode.set(komustDir.map { it.file("scope.mode") })
@@ -121,6 +126,13 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.verifiedTestTasks.set(extension.verifiedTestTasks)
             task.verified.convention(extension.verifiedTestTasks.map { it.isNotEmpty() })
             task.dependsOn(target.provider { if (task.verified.get()) emptyList() else listOf(resolveScope) })
+            task.outputs.files(task.verified.zip(task.outputDirectory) { verified, output ->
+                if (verified) listOf(output.file(MutationTestTask.VERIFIED_REPORT))
+                else listOf("engine-input.json", "report.json", "survivors.json", "report.txt").map(output::file)
+            })
+            task.outputs.dirs(task.verified.zip(task.outputDirectory) { verified, output ->
+                if (verified) listOf(output.dir("verified")) else emptyList()
+            })
             task.outputs.upToDateWhen { !task.verified.get() }
         }
         val upToDateNotice = target.tasks.register("komustMutationTestUpToDateNotice") { task ->
@@ -156,7 +168,6 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             wireAuthoredDiscovery(target)
             mutationTest.configure { task ->
                 task.verifiedOwner.set(target.path)
-                task.verifiedCatalog.set(target.layout.buildDirectory.file("komust/authored-edits-main.json"))
                 task.verifiedRoot.set(target.rootProject.layout.projectDirectory)
                 task.verifiedBuildOutputs.set(target.provider {
                     target.rootProject.allprojects.map { it.layout.buildDirectory.get().asFile.absolutePath }
@@ -198,6 +209,7 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         val kotlin = project.extensions.getByType(KotlinJvmProjectExtension::class.java)
         val kotlinTarget = kotlin.target
         val mainCompilation = kotlinTarget.compilations.getByName(SourceSet.MAIN_SOURCE_SET_NAME)
+        val mainCompile = mainCompilation.compileTaskProvider.map { it as KotlinCompile }
         val classesDir = project.layout.buildDirectory.dir("komust/classes/main")
         val manifestFile = project.layout.buildDirectory.file("komust/mutants-main.json")
 
@@ -211,7 +223,6 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
         }
 
         val mutation = kotlinTarget.compilations.create(MUTATION_COMPILATION_NAME)
-        mutation.defaultSourceSet.kotlin.setSrcDirs(mainCompilation.defaultSourceSet.kotlin.srcDirs)
 
         mutation.compileTaskProvider.configure { compileTask ->
             (compileTask as KotlinCompile).apply {
@@ -220,40 +231,51 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 libraries.from(mainCompilation.compileDependencyFiles)
                 libraries.from(project.configurations.getByName("komustRuntimeGuardClasspath"))
                 destinationDirectory.set(classesDir)
-                if (replaysIrIn(project)) {
-                    source(mainCompilation.defaultSourceSet.kotlin)
-                    source(mainCompilation.compileTaskProvider.map { (it as KotlinCompile).javaSources })
-                    useCompilerOptionsFrom(mainCompilation, preserveModuleName = true)
-                    incremental = false
-                } else {
+                source(mainCompilation.defaultSourceSet.kotlin)
+                source(mainCompile.map { it.javaSources })
+                useCompilerOptionsFrom(mainCompilation, preserveModuleName = true)
+                // Every compiler invocation replaces the manifest with the sites it saw.
+                incremental = false
+                if (!replaysIrIn(project)) {
                     dependsOn(resolveScope)
+                    inputs.file(resolveScope.flatMap { it.scopeJson })
+                    inputs.file(resolveScope.flatMap { it.scopeMode })
+                    outputs.file(manifestFile)
                 }
             }
         }
 
+        val sourceSets = project.extensions.getByType(SourceSetContainer::class.java)
+        val main = sourceSets.getByName(SourceSet.MAIN_SOURCE_SET_NAME)
+        val test = sourceSets.getByName(SourceSet.TEST_SOURCE_SET_NAME)
+        val testLauncher = project.tasks.named(test.name, Test::class.java).flatMap { it.javaLauncher }
+        val daemonLauncher = project.extensions.getByType(JavaToolchainService::class.java).launcherFor { }
+        val engineLauncher = testLauncher.filter { it.metadata.languageVersion.asInt() >= 21 }.orElse(daemonLauncher)
+        val ordinaryKotlinClasses = project.files(mainCompile.flatMap { it.destinationDirectory })
+
         mutationTest.configure { task ->
-            task.classesUnderTest.from(classesDir)
-            task.mutationManifests.from(manifestFile)
+            task.engineJavaLauncher.set(task.verified.flatMap { verified ->
+                if (verified) project.provider<JavaLauncher> { null } else engineLauncher
+            })
+            task.classesUnderTest.from(project.provider {
+                if (task.verified.get()) project.files()
+                else project.files(classesDir, main.output.classesDirs - ordinaryKotlinClasses)
+            })
+            task.mutationManifests.from(project.provider {
+                if (task.verified.get()) emptyList() else listOf(manifestFile)
+            })
             task.dependsOn(project.provider {
                 if (task.verified.get()) emptyList() else listOf(mutation.compileTaskProvider)
             })
-        }
-
-        kotlinTarget.compilations.findByName(SourceSet.TEST_SOURCE_SET_NAME)?.let { testCompilation ->
-            mutationTest.configure { task ->
-                task.testClassRoots.from(project.provider {
-                    if (task.verified.get()) project.files() else testCompilation.output.classesDirs
-                })
-                task.testRuntimeClasspath.from(project.provider {
-                    if (task.verified.get()) project.files() else testCompilation.runtimeDependencyFiles
-                })
-                task.mainRuntimeClasspath.from(project.provider {
-                    if (task.verified.get()) project.files() else mainCompilation.runtimeDependencyFiles
-                })
-                task.dependsOn(project.provider {
-                    if (task.verified.get()) emptyList() else listOf(testCompilation.compileTaskProvider)
-                })
-            }
+            task.testClassRoots.from(project.provider {
+                if (task.verified.get()) project.files() else test.output.classesDirs
+            })
+            task.testRuntimeClasspath.from(project.provider {
+                if (task.verified.get()) project.files() else test.runtimeClasspath - ordinaryKotlinClasses
+            })
+            task.mainRuntimeClasspath.from(project.provider {
+                if (task.verified.get()) project.files() else main.runtimeClasspath - ordinaryKotlinClasses
+            })
         }
     }
 
@@ -270,14 +292,17 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.dependsOn(discovery.compileTaskProvider)
             task.sources.from(main.defaultSourceSet.kotlin)
         }
-        val verifiedReport = project.layout.buildDirectory.file("komust/verified-report.json")
         project.gradle.taskGraph.whenReady { graph ->
             val taskPath = project.path.trimEnd(':') + ":" + MutationTestTask.NAME
             if (!project.gradle.startParameter.isDryRun && graph.hasTask(taskPath) && mutationTest.get().verified.get()) {
-                initializeVerifiedCampaignReport(verifiedReport.get().asFile.toPath())
+                val report = mutationTest.get().outputDirectory.file(MutationTestTask.VERIFIED_REPORT)
+                initializeVerifiedCampaignReport(report.get().asFile.toPath())
             }
         }
         mutationTest.configure { task ->
+            task.verifiedCatalog.from(project.provider {
+                if (task.verified.get()) listOf(catalog) else emptyList()
+            })
             task.dependsOn(project.provider {
                 if (task.verified.get()) listOf(discover) else emptyList()
             })
@@ -296,8 +321,9 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
             scope.allScope.set(discover.flatMap { it.allScope })
             scope.since.set(discover.flatMap { it.since })
             scope.files.set(discover.flatMap { it.files })
-            scope.scopeDocument.set(discover.flatMap { it.scopeDocument })
-            scope.outputs.upToDateWhen { false }
+            scope.scopeDocument.set(discover.flatMap { it.scopeDocument }.map {
+                project.layout.projectDirectory.asFile.toPath().resolve(it).toString()
+            })
         }
         discovery.compileTaskProvider.configure { compile ->
             (compile as KotlinCompile).apply {
@@ -366,22 +392,22 @@ public class KomustGradlePlugin : KotlinCompilerPluginSupportPlugin {
 
         return project.provider {
             buildList {
+                val root = project.rootDir.toPath()
+                val scopeOrigin = if (discovery) root else project.projectDir.toPath()
+                val repository = try {
+                    ScopeResolver().repositoryRoot(scopeOrigin)
+                } catch (_: ScopeResolutionException) {
+                    root // --all also works outside a Git checkout.
+                }
+                add(SubpluginOption("projectDir", repository.toString()))
                 if (discovery) {
-                    val root = project.rootDir.toPath()
-                    val repository = try {
-                        ScopeResolver().repositoryRoot(root)
-                    } catch (_: ScopeResolutionException) {
-                        root // --all also works outside a Git checkout.
-                    }
                     val catalog = project.layout.buildDirectory.file("komust/authored-edits-main.json").get().asFile
                     add(SubpluginOption("authoredCatalog", catalog.absolutePath))
                     add(SubpluginOption("authoredModule", project.path))
                     add(SubpluginOption("authoredSourceSet", SourceSet.MAIN_SOURCE_SET_NAME))
-                    add(SubpluginOption("projectDir", repository.toString()))
                 } else {
                     val manifest = project.layout.buildDirectory.file("komust/mutants-main.json").get().asFile
                     add(SubpluginOption("manifest", manifest.absolutePath))
-                    add(SubpluginOption("projectDir", project.projectDir.absolutePath))
                 }
 
                 extension.operators.disabled.get().forEach { add(SubpluginOption("disabledOperators", it)) }

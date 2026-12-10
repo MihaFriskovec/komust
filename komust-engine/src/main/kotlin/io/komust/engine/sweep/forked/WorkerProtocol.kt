@@ -5,20 +5,19 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
 /**
- * The line-framed wire protocol between the controller ([ForkedMutantSweep]) and
+ * The line-framed protocol between the controller ([ForkedMutantSweep]) and
  * a forked worker JVM ([io.komust.engine.sweep.forked.worker.WorkerMain]).
  *
  * **Controller → worker** (worker stdin): one [WorkItem] JSON object per line.
  * Closing the stream (EOF) tells the worker to exit cleanly.
  *
- * **Worker → controller** (worker stdout): one [WorkerMessage] per line, each
- * prefixed with [MARKER] so a stray `println` from the code under test on stdout
- * is ignored rather than parsed as a message. Anything the worker writes to
- * stderr is passed through untouched for debugging.
+ * **Worker → controller** (separate protocol file): one [WorkerMessage] per
+ * line, each prefixed with [MARKER]. Console output is captured separately for
+ * debugging.
  */
 internal object WorkerProtocol {
 
-    /** Prefix on every worker→controller line — stray stdout without it is dropped. */
+    /** Prefix on every worker→controller line. */
     const val MARKER: String = "##komust##"
 
     val json: Json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
@@ -36,6 +35,7 @@ internal object WorkerProtocol {
 internal data class WorkItem(
     val mutantId: String,
     val tests: List<CoveringTestSpec>,
+    val pinned: Boolean = false,
 )
 
 /** One covering test plus its baseline-relative timeout budget (ADR-0003). */
@@ -102,7 +102,7 @@ internal sealed interface WorkerMessage {
     }
 
     companion object {
-        /** Parse one worker stdout line, or `null` if it is not a protocol line. */
+        /** Parse one worker line, or `null` if it is not a protocol line. */
         fun parse(line: String): WorkerMessage? {
             val prefix = "${WorkerProtocol.MARKER} "
             val trimmed = line.trim()
