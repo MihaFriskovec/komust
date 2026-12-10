@@ -20,6 +20,7 @@ import java.io.PrintStream
 import java.nio.file.Path
 import kotlin.io.path.exists
 import kotlin.io.path.readText
+import kotlin.io.path.writeText
 
 /**
  * Seam 2 (walking-skeleton stories 20–21): drive [EngineRunner] over the
@@ -194,6 +195,27 @@ class EngineRunnerTest {
         }
         val aborted = assertInstanceOf<EngineRunner.Outcome.Aborted>(outcome)
         assertTrue(aborted.reason.contains("green baseline", ignoreCase = true), aborted.reason)
+    }
+
+    @Test fun `an empty manifest writes zero-mutant reports without running tests`(@TempDir tmp: Path) {
+        val manifest = tmp.resolve("mutants.json")
+        manifest.writeText("""{"schemaVersion":"1.0","mutants":[]}""")
+        val input = EngineInput(
+            classesUnderTest = emptyList(),
+            testClassRoots = emptyList(),
+            mutationManifests = listOf(manifest.toString()),
+            workerClasspath = emptyList(),
+            reloadableRoots = emptyList(),
+            outputDir = tmp.resolve("out").toString(),
+        )
+
+        val completed = assertInstanceOf<EngineRunner.Outcome.Completed>(EngineRunner.run(input))
+
+        assertEquals(0, completed.counts.total)
+        assertTrue(ReportJson.decodeReport(completed.report.reportJson.readText()).mutants.isEmpty())
+        val survivors = ReportJson.decodeSurvivors(completed.report.survivorsJson.readText())
+        assertTrue(survivors.survivors.isEmpty())
+        assertTrue(survivors.noCoverage.isEmpty())
     }
 
     private inline fun <reified T> assertInstanceOf(value: Any?): T {

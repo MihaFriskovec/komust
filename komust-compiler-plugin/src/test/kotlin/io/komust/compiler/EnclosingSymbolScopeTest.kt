@@ -77,7 +77,7 @@ class EnclosingSymbolScopeTest {
     @Test
     fun `a whole-file scope entry weaves every declaration in the file`() {
         val result = FixtureCompiler.compile(
-            "Scoped.kt",
+            "app/src/main/kotlin/Scoped.kt",
             twoFns,
             scopeJson = ScopeJson.encode(MutationScope.ofWholeFiles(listOf("Scoped.kt"))),
         )
@@ -103,6 +103,37 @@ class EnclosingSymbolScopeTest {
             "other/pkg/Scoped.kt" to listOf(LineRange(1, 200)),
         )
         assertTrue(wrongDir.mutants.isEmpty(), wrongDir.messages)
+    }
+
+    @Test
+    fun `configured root distinguishes a subproject file from an identical root path suffix`() {
+        val result = FixtureCompiler.compile(
+            "src/main/kotlin/Scoped.kt",
+            twoFns,
+            extraFiles = listOf("app/src/main/kotlin/Scoped.kt" to twoFns.replace("scoped", "app")),
+            scopeJson = ScopeJson.encode(MutationScope.ofWholeFiles(listOf("src/main/kotlin/Scoped.kt"))),
+            writeManifest = true,
+        )
+        assertTrue(result.ok, result.messages)
+        assertEquals(setOf(4, 8), lines(result), result.messages)
+        assertEquals(
+            setOf("io.komust.scoped.ScopedKt"),
+            result.mutants.map { it.binaryClass }.toSet(),
+        )
+    }
+
+    @Test
+    fun `configured root treats a bare filename as the root file only`() {
+        val result = FixtureCompiler.compile(
+            "Scoped.kt",
+            twoFns,
+            extraFiles = listOf("app/src/main/kotlin/Scoped.kt" to twoFns.replace("scoped", "app")),
+            scopeJson = ScopeJson.encode(MutationScope.ofWholeFiles(listOf("Scoped.kt"))),
+            writeManifest = true,
+        )
+        assertTrue(result.ok, result.messages)
+        assertEquals(setOf(4, 8), lines(result), result.messages)
+        assertEquals(setOf("io.komust.scoped.ScopedKt"), result.mutants.map { it.binaryClass }.toSet())
     }
 
     @Test

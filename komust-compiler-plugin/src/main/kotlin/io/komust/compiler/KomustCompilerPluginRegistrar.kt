@@ -30,6 +30,7 @@ public class KomustCompilerPluginRegistrar : CompilerPluginRegistrar() {
 
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
         val diagnostics = KotlinIrCompat.pluginDiagnostics(configuration)
+        val projectDir = configuration.get(KomustCommandLineProcessor.KEY_PROJECT_DIR)
         val scopeFilter = MutationScopeFilter.from(
             configuration.get(KomustCommandLineProcessor.KEY_SCOPE_PATH),
             diagnostics,
@@ -40,7 +41,7 @@ public class KomustCompilerPluginRegistrar : CompilerPluginRegistrar() {
                 this,
                 AuthoredDiscovery(
                     Path.of(authoredCatalog),
-                    Path.of(configuration.get(KomustCommandLineProcessor.KEY_PROJECT_DIR) ?: "."),
+                    Path.of(projectDir ?: "."),
                     configuration.get(KomustCommandLineProcessor.KEY_AUTHORED_MODULE) ?: ":",
                     configuration.get(KomustCommandLineProcessor.KEY_AUTHORED_SOURCE_SET) ?: "main",
                     scopeFilter,
@@ -66,7 +67,7 @@ public class KomustCompilerPluginRegistrar : CompilerPluginRegistrar() {
                 config,
                 scopeFilter,
                 configuration.get(KomustCommandLineProcessor.KEY_MANIFEST_PATH),
-                configuration.get(KomustCommandLineProcessor.KEY_PROJECT_DIR),
+                projectDir?.let { runCatching { Path.of(it).toAbsolutePath().normalize() }.getOrNull() },
             ),
         )
     }

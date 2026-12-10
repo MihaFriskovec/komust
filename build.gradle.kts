@@ -113,14 +113,40 @@ val qualificationIdentity = providers.gradleProperty("komustPublicIdentity").map
 val qualificationRepository = layout.buildDirectory.dir("qualification-repository")
 val qualificationManifest = layout.buildDirectory.file("qualification/qualification-manifest.json")
 
+fun cleanQualificationCommit(): String {
+    val status = providers.exec {
+        commandLine("git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
+    }.standardOutput.asText.get()
+    if (status.isNotBlank()) {
+        throw GradleException("Qualification requires a clean Git worktree. Commit or remove the changes before staging.")
+    }
+    return providers.exec {
+        commandLine("git", "rev-parse", "HEAD")
+    }.standardOutput.asText.get().trim()
+}
+
+var stagedQualificationCommit: String? = null
+gradle.taskGraph.whenReady {
+    // Validate before the publication dependencies run, including compilation.
+    if (!gradle.startParameter.isDryRun &&
+        (hasTask(":stagePublications") || allTasks.any { it.name.endsWith("ToQualificationRepository") })
+    ) {
+        stagedQualificationCommit = cleanQualificationCommit()
+    }
+}
+
 val generateQualificationManifest = tasks.register<GenerateQualificationManifestTask>("generateQualificationManifest") {
     group = "publishing"
     description = "Records the immutable commit, coordinates, names, sizes, and SHA-256s of the staged candidate."
     dependsOn("stagePublications")
     repository.set(qualificationRepository)
-    candidateCommit.set(providers.exec {
-        commandLine("git", "rev-parse", "HEAD")
-    }.standardOutput.asText.map(String::trim))
+    candidateCommit.set(providers.provider {
+        cleanQualificationCommit().also { commit ->
+            if (commit != stagedQualificationCommit) {
+                throw GradleException("Qualification requires the same Git commit throughout staging.")
+            }
+        }
+    })
     publicGroup.set(qualificationIdentity.map { it.group })
     publicPluginId.set(qualificationIdentity.map { it.pluginId })
     publicVersion.set(providers.gradleProperty("komustVersion"))
@@ -130,13 +156,13 @@ val generateQualificationManifest = tasks.register<GenerateQualificationManifest
 tasks.register<VerifyQualificationManifestTask>("verifyQualificationManifest") {
     group = "verification"
     description = "Verifies staged or production publication bytes against the Qualification manifest."
-    dependsOn(generateQualificationManifest)
-    manifest.set(qualificationManifest)
-    repository.set(
-        providers.gradleProperty("qualificationRepository")
-            .map { layout.projectDirectory.dir(it) }
-            .orElse(qualificationRepository),
-    )
+    val productionRepository = providers.gradleProperty("qualificationRepository")
+    if (productionRepository.isPresent) {
+        manifest.set(qualificationManifest)
+    } else {
+        manifest.set(generateQualificationManifest.flatMap { it.manifest })
+    }
+    repository.set(productionRepository.map { layout.projectDirectory.dir(it) }.orElse(qualificationRepository))
     publicGroup.set(qualificationIdentity.map { it.group })
     publicPluginId.set(qualificationIdentity.map { it.pluginId })
     publicVersion.set(providers.gradleProperty("komustVersion"))

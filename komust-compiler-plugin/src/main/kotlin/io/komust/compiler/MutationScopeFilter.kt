@@ -23,11 +23,9 @@ import java.nio.file.Paths
  * ## Path matching
  *
  * `scope.json` paths are repo-root-relative, `/`-separated (docs/scope-json.md).
- * The compiler reports each `IrFile` by whatever path it was invoked with —
- * absolute in a Gradle build, harness-dependent under `kotlin-compile-testing`.
- * A scope entry matches a compiled file when the file's (`/`-normalised) path
- * equals the entry path or ends with `"/" + entryPath`: an exact match for a
- * full relative path that degrades to a basename match for a bare filename.
+ * The weaver provides the same repository-relative path it records in the
+ * manifest. Direct compiler callers without a configured root retain the
+ * relative suffix match, which also handles bare filenames.
  *
  * ## Unconfigured vs. empty
  *
@@ -48,12 +46,13 @@ internal class MutationScopeFilter private constructor(private val scope: Mutati
      * and so should have its mutation points woven. Always `true` when
      * [unfiltered].
      */
-    fun enclosesChange(sourceFilePath: String, startLine: Int, endLine: Int): Boolean {
+    fun enclosesChange(sourceFilePath: String, startLine: Int, endLine: Int, allowPathSuffix: Boolean): Boolean {
         val scope = scope ?: return true
-        val normalized = sourceFilePath.replace('\\', '/')
         return scope.files
             .asSequence()
-            .filter { entry -> normalized == entry.path || normalized.endsWith("/${entry.path}") }
+            .filter { entry ->
+                entry.path == sourceFilePath || (allowPathSuffix && sourceFilePath.endsWith("/${entry.path}"))
+            }
             .flatMap { it.ranges }
             .any { it.start <= endLine && startLine <= it.end }
     }

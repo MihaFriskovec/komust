@@ -2,7 +2,6 @@ package io.komust.compiler
 
 import org.jetbrains.kotlin.config.KotlinCompilerVersion
 import java.io.File
-import java.nio.file.Paths
 
 /**
  * Writes the **mutation manifest** — the list of mutants the IR pass wove into
@@ -25,31 +24,25 @@ internal object MutationManifestWriter {
 
     /**
      * Write the manifest for [mutants] to [path], creating parent directories.
-     * Source paths are made [projectDir]-relative and `/`-separated so a
-     * `report.json` reader can open the file without guessing a working
-     * directory (matching `scope.json`); a mutant outside [projectDir], or a
-     * null [projectDir], keeps the compiler's raw path.
+     * The weaver supplies the repository-relative source path when available.
      */
-    fun write(path: String, mutants: List<WovenMutant>, projectDir: String? = null) {
+    fun write(path: String, mutants: List<WovenMutant>) {
         val file = File(path)
         file.absoluteFile.parentFile?.mkdirs()
-        file.writeText(render(mutants, projectDir))
+        file.writeText(render(mutants))
     }
 
     /** The manifest JSON text (trailing newline, like `scope.json` / `report.json`). */
-    fun render(mutants: List<WovenMutant>, projectDir: String? = null): String {
-        val root = projectDir?.let { runCatching { Paths.get(it).toAbsolutePath().normalize() }.getOrNull() }
-        val sorted = mutants
-            .map { it to relativize(it.filePath, root) }
-            .sortedWith(compareBy({ it.second }, { it.first.line }, { it.first.id }))
+    fun render(mutants: List<WovenMutant>): String {
+        val sorted = mutants.sortedWith(compareBy({ it.filePath }, { it.line }, { it.id }))
         return buildString {
             append("{\n")
             append("  \"schemaVersion\": ").append(jsonString(SCHEMA_VERSION)).append(",\n")
             append("  \"kotlinCompilerVersion\": ").append(jsonString(KotlinCompilerVersion.VERSION)).append(",\n")
             append("  \"mutants\": [")
-            sorted.forEachIndexed { index, (mutant, relPath) ->
+            sorted.forEachIndexed { index, mutant ->
                 append(if (index == 0) "\n" else ",\n")
-                append("    ").append(entry(mutant, relPath))
+                append("    ").append(entry(mutant))
             }
             if (sorted.isNotEmpty()) append("\n  ")
             append("]\n")
@@ -57,22 +50,12 @@ internal object MutationManifestWriter {
         }
     }
 
-    /** [rawPath] made relative to [root] and `/`-separated, or `/`-normalised as-is. */
-    private fun relativize(rawPath: String, root: java.nio.file.Path?): String {
-        val normalized = rawPath.replace('\\', '/')
-        if (root == null) return normalized
-        return runCatching {
-            val abs = Paths.get(rawPath).toAbsolutePath().normalize()
-            if (abs.startsWith(root)) root.relativize(abs).toString().replace('\\', '/') else normalized
-        }.getOrDefault(normalized)
-    }
-
-    private fun entry(mutant: WovenMutant, relPath: String): String {
+    private fun entry(mutant: WovenMutant): String {
         val (original, mutated) = splitChange(mutant.description)
         return buildString {
             append('{')
             field("id", jsonString(mutant.id)); append(", ")
-            field("path", jsonString(relPath)); append(", ")
+            field("path", jsonString(mutant.filePath)); append(", ")
             field("startLine", mutant.line.toString()); append(", ")
             field("endLine", mutant.endLine.toString()); append(", ")
             field("column", mutant.column.toString()); append(", ")

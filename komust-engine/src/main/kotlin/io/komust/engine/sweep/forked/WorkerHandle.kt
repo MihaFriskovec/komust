@@ -24,10 +24,10 @@ internal interface WorkerHandle {
 /** Something a worker did, delivered to the controller's single event queue. */
 internal sealed interface WorkerEvent {
 
-    /** The worker emitted a protocol [WorkerMessage] on stdout. */
+    /** The worker emitted a protocol [WorkerMessage]. */
     data class Message(val message: WorkerMessage) : WorkerEvent
 
-    /** The worker process exited with [code] (its stdout is now closed). */
+    /** The worker process exited with [code] and its remaining protocol output was delivered. */
     data class Exited(val code: Int) : WorkerEvent
 }
 
@@ -35,7 +35,7 @@ internal sealed interface WorkerEvent {
 internal data class WorkerEnvelope(val workerId: Int, val event: WorkerEvent)
 
 /**
- * Launches workers. Every [WorkerEvent] a launched worker produces — each stdout
+ * Launches workers. Every [WorkerEvent] a launched worker produces — each
  * [WorkerMessage] and the terminal [WorkerEvent.Exited] — must be delivered to
  * [sink] as a [WorkerEnvelope]. `sink` is safe to call from any thread.
  */

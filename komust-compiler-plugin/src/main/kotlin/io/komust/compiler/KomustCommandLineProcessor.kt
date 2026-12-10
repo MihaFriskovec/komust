@@ -74,7 +74,7 @@ public class KomustCommandLineProcessor : CommandLineProcessor {
         CliOption(
             optionName = OPTION_PROJECT_DIR,
             valueDescription = "<path>",
-            description = "Project directory — mutation-manifest source paths are made relative to it",
+            description = "Source root for mutation scope paths, manifest paths, and mutant IDs",
             required = false,
             allowMultipleOccurrences = false,
         ),

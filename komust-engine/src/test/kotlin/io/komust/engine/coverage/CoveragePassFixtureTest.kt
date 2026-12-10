@@ -174,4 +174,22 @@ class CoveragePassFixtureTest {
         val fixture = FixtureProject.compile(tmp.toFile().resolve("empty"), listOf(CALC, INLINE))
         assertThrows<EmptyTestSuiteException> { runPass(fixture) }
     }
+
+    @Test
+    fun `an entirely skipped test suite fails the baseline`(@TempDir tmp: Path) {
+        val tests = "CalculatorTest.kt" to """
+            package fixture
+
+            import org.junit.jupiter.api.Disabled
+            import org.junit.jupiter.api.Test
+
+            class CalculatorTest {
+                @Disabled @Test fun skipped() = Unit
+            }
+        """.trimIndent()
+        val fixture = FixtureProject.compile(tmp.toFile().resolve("skipped"), listOf(CALC, tests))
+
+        val error = assertThrows<EmptyTestSuiteException> { runPass(fixture) }
+        assertTrue(error.message!!.contains("no tests passed"))
+    }
 }

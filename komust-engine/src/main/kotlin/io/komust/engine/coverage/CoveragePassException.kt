@@ -41,14 +41,12 @@ public class RedBaselineException(
 }
 
 /**
- * The test classpath roots produced no discoverable tests. A mutation run with
- * nothing to run every mutant against is almost certainly a wiring mistake
- * (wrong roots, missing test engine), so the pass fails loudly rather than
- * reporting every mutant as `NO_COVERAGE`.
+ * No tests passed in the baseline. This can happen when discovery finds no tests
+ * or when all discovered tests are skipped or aborted.
  */
 public class EmptyTestSuiteException(roots: Collection<Any>) : CoveragePassException(
-    "no tests were discovered on the test classpath roots: $roots — " +
-        "check the roots point at compiled test classes and a JUnit Platform engine is present",
+    "no tests passed on the test classpath roots: $roots — " +
+        "check the compiled test classes, JUnit Platform engine, and skipped or aborted tests",
 )
 
 /**

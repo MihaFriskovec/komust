@@ -2,6 +2,8 @@ package io.komust.compiler
 
 import io.komust.compiler.ir.KotlinIrCompat
 import io.komust.compiler.ir.PluginDiagnostics
+import java.io.IOException
+import java.nio.file.Path
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
@@ -32,12 +34,12 @@ internal class KomustIrGenerationExtension(
     private val config: OperatorConfig,
     private val scopeFilter: MutationScopeFilter,
     private val manifestPath: String? = null,
-    private val projectDir: String? = null,
+    private val sourceRoot: Path? = null,
 ) : IrGenerationExtension {
 
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         val module = KotlinIrCompat.moduleName(moduleFragment)
-        val woven = KotlinIrCompat.weaveMutations(moduleFragment, pluginContext, diagnostics, config, scopeFilter)
+        val woven = KotlinIrCompat.weaveMutations(moduleFragment, pluginContext, diagnostics, config, scopeFilter, sourceRoot)
 
         for (mutant in woven) {
             diagnostics.info(
@@ -53,10 +55,11 @@ internal class KomustIrGenerationExtension(
         // ADR-0005). A per-source-set compilation each writes its own; the
         // Gradle plugin points every mutation compilation at a distinct path.
         manifestPath?.let { path ->
-            runCatching { MutationManifestWriter.write(path, woven, projectDir) }
-                .onFailure {
-                    diagnostics.warn("komust: could not write the mutation manifest to '$path' (${it.message})")
-                }
+            try {
+                MutationManifestWriter.write(path, woven)
+            } catch (failure: IOException) {
+                diagnostics.error("komust: could not write the mutation manifest to '$path' (${failure.message})")
+            }
         }
     }
 }

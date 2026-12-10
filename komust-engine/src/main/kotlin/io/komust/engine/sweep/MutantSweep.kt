@@ -51,9 +51,8 @@ public class MutantSweep(
         // An override fully replaces the coverage-derived set (ADR-0004 §5) and,
         // because it pins ≥1 test, keeps the mutant out of NO_COVERAGE.
         val pinned = testSelection.testsFor(mutant)
-        val covering = pinned
-            ?: coveragePass.index.testsCovering(mutant.coverageKey).ifEmpty { return MutantResult.noCoverage(mutant) }
-        val ordered = CoveringTestSelection.orderFastestFirst(coveragePass, covering)
+        val ordered = CoveringTestSelection.select(coveragePass, mutant, pinned)
+        if (ordered.isEmpty()) return MutantResult.noCoverage(mutant)
 
         switch.activate(mutant.id)
         try {

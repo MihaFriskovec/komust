@@ -1,6 +1,7 @@
 package io.komust.engine.sweep
 
 import io.komust.engine.coverage.TestId
+import org.junit.platform.commons.JUnitException
 import org.junit.platform.engine.discovery.DiscoverySelectors.selectUniqueId
 import org.junit.platform.launcher.Launcher
 import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder
@@ -103,8 +104,13 @@ public class JUnitPlatformCoveringTestRunner(
      * to decide whether it must recycle itself.
      */
     public fun runReportingFailures(test: TestId): CoveringTestOutcome {
+        val selector = try {
+            selectUniqueId(test.uniqueId)
+        } catch (e: JUnitException) {
+            throw UnresolvableCoveringTestException(test).also { it.initCause(e) }
+        }
         val request = LauncherDiscoveryRequestBuilder.request()
-            .selectors(selectUniqueId(test.uniqueId))
+            .selectors(selector)
             // The covering-test run mirrors the coverage pass: sequential, no
             // Jupiter parallelism (the process-global switch has one slot).
             .configurationParameter("junit.jupiter.execution.parallel.enabled", "false")
@@ -113,10 +119,6 @@ public class JUnitPlatformCoveringTestRunner(
         val summary = SummaryGeneratingListener()
         launcherFactory().execute(request, summary)
         val stats = summary.summary
-
-        // A selector that resolved to nothing is a wiring/suite-drift bug, not a
-        // survivor and not a kill — fail loudly (matches the coverage package's
-        // stance on an empty test set).
         if (stats.testsFoundCount == 0L) throw UnresolvableCoveringTestException(test)
 
         val failures = stats.failures.mapNotNull { it.exception }
@@ -124,6 +126,7 @@ public class JUnitPlatformCoveringTestRunner(
         // covering test could not complete under the mutant — detected
         // divergence, scored as a kill (ADR-0003 outcome taxonomy).
         val failed = stats.containersFailedCount > 0L || stats.totalFailureCount > 0L
+        if (!failed && stats.testsStartedCount == 0L) throw UnresolvableCoveringTestException(test)
         return CoveringTestOutcome(
             verdict = if (failed) TestVerdict.FAILED else TestVerdict.PASSED,
             failures = failures,

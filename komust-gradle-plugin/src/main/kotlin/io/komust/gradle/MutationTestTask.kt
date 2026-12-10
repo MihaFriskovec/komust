@@ -3,7 +3,6 @@ package io.komust.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
-import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
@@ -11,12 +10,13 @@ import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.Nested
 import org.gradle.api.tasks.Optional
-import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.options.Option
+import org.gradle.jvm.toolchain.JavaLauncher
 import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.ByteArrayOutputStream
@@ -32,12 +32,12 @@ import javax.inject.Inject
  * Default scope is the git modified-files diff (#6); the `@Option`s below select
  * scope and overrides per run. `--all` / `--since` / `--files` / `--scope` are
  * read at *mutation-compile* time (the compiler plugin filters by scope), so the
- * compilation depends on this task's option values; `--tests` / `--no-cache` are
- * engine-time and consumed here.
+ * compilation depends on this task's option values. `--tests` overrides legacy
+ * engine test selection; `--no-cache` disables reuse in a verified campaign.
  *
  * Not wired into `check` — a normal build and CI are unaffected until opted in.
  */
-@DisableCachingByDefault(because = "Forks a dedicated engine JVM that runs the full mutation analysis; the engine keeps its own cross-run mutant-result cache")
+@DisableCachingByDefault(because = "Forks processes to run mutation analysis against the consumer build")
 public abstract class MutationTestTask : DefaultTask() {
 
     // --- Per-run scope + overrides (ADR-0005 §5) ---------------------------
@@ -71,7 +71,7 @@ public abstract class MutationTestTask : DefaultTask() {
     public abstract val reuseVerifiedVerdict: Property<Boolean>
 
     @get:Input @get:Optional
-    @get:Option(option = "no-cache", description = "Bypass the cross-run mutant-result cache for this run")
+    @get:Option(option = "no-cache", description = "Bypass verdict reuse for a verified campaign")
     public abstract val noCache: Property<Boolean>
 
     @get:Input
@@ -94,7 +94,8 @@ public abstract class MutationTestTask : DefaultTask() {
     public abstract val verifiedTimeout: Property<String>
 
     @get:Internal internal abstract val verifiedRoot: DirectoryProperty
-    @get:Internal internal abstract val verifiedCatalog: RegularFileProperty
+    @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
+    internal abstract val verifiedCatalog: ConfigurableFileCollection
     @get:Internal internal abstract val verifiedBuildOutputs: ListProperty<String>
     @get:Internal internal abstract val verifiedRebuildTasks: ListProperty<String>
     @get:Internal internal abstract val verifiedStandalone: Property<Boolean>
@@ -129,8 +130,11 @@ public abstract class MutationTestTask : DefaultTask() {
     @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
     public abstract val mutationManifests: ConfigurableFileCollection
 
-    @get:OutputDirectory
+    @get:Internal
     public abstract val outputDirectory: DirectoryProperty
+
+    @get:Nested @get:Optional
+    internal abstract val engineJavaLauncher: Property<JavaLauncher>
 
     @get:Input public abstract val workers: Property<Int>
     @get:Input public abstract val timeoutFactor: Property<Double>
@@ -164,22 +168,17 @@ public abstract class MutationTestTask : DefaultTask() {
                     "configuration — the coverage pass needs -javaagent:jacocoagent.jar on the engine fork",
             )
 
-        val workerClasspath = (
-            engineClasspath.files +
-                testRuntimeClasspath.files +
-                mainRuntimeClasspath.files +
-                runtimeGuardClasspath.files +
-                classesUnderTest.files +
-                testClassRoots.files
-            ).distinct().map { it.absolutePath }
+        val executionClasspath = engineClasspath + runtimeGuardClasspath + classesUnderTest + testClassRoots +
+            testRuntimeClasspath + mainRuntimeClasspath
 
+        val launcher = engineJavaLauncher.get()
         val override = parseTestsOverride(tests.orNull)
 
         val model = EngineInputWriter.Model(
             classesUnderTest = classesUnderTest.files.map { it.absolutePath },
             testClassRoots = testClassRoots.files.map { it.absolutePath },
             mutationManifests = mutationManifests.files.filter { it.isFile }.map { it.absolutePath },
-            workerClasspath = workerClasspath,
+            workerClasspath = executionClasspath.files.map { it.absolutePath },
             reloadableRoots = (classesUnderTest.files + testClassRoots.files).map { it.absolutePath },
             outputDir = out.absolutePath,
             workers = workers.get(),
@@ -191,7 +190,7 @@ public abstract class MutationTestTask : DefaultTask() {
             testOverridePerFile = override.second,
             komustVersion = komustVersion.get(),
             kotlinVersion = kotlinVersion.get(),
-            jdkVersion = System.getProperty("java.version") ?: "unknown",
+            jdkVersion = launcher.metadata.javaRuntimeVersion,
         )
 
         val inputJson = out.resolve("engine-input.json")
@@ -201,8 +200,8 @@ public abstract class MutationTestTask : DefaultTask() {
         val errorOutput = ByteArrayOutputStream()
         val result = exec.javaexec { spec ->
             spec.mainClass.set("io.komust.engine.EngineMainKt")
-            spec.classpath = engineClasspath + runtimeGuardClasspath + classesUnderTest + testClassRoots +
-                testRuntimeClasspath + mainRuntimeClasspath
+            spec.executable = launcher.executablePath.asFile.absolutePath
+            spec.classpath = executionClasspath
             spec.args(inputJson.absolutePath)
             spec.jvmArgs("-javaagent:${jacocoAgent.absolutePath}")
             spec.standardOutput = standardOutput
@@ -224,26 +223,39 @@ public abstract class MutationTestTask : DefaultTask() {
         }
     }
 
-    /** `--tests` value → (global ids, per-file id sets). `path=a;b` segments are per-file; bare ids are global. */
-    private fun parseTestsOverride(raw: String?): Pair<List<String>, Map<String, List<String>>> {
-        if (raw.isNullOrBlank()) return emptyList<String>() to emptyMap()
-        val global = mutableListOf<String>()
-        val perFile = linkedMapOf<String, MutableList<String>>()
-        for (segment in raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
-            val eq = segment.indexOf('=')
-            if (eq > 0) {
-                val path = segment.substring(0, eq).trim()
-                perFile.getOrPut(path) { mutableListOf() }
-                    .addAll(segment.substring(eq + 1).split(';').map { it.trim() }.filter { it.isNotEmpty() })
-            } else {
-                global += segment
-            }
-        }
-        return global to perFile
-    }
-
     internal companion object {
         const val NAME: String = "mutationTest"
+        const val VERIFIED_REPORT = "verified-report.json"
         private val JACOCO_AGENT = Regex("""org\.jacoco\.agent-.*-runtime\.jar""")
     }
+}
+
+/** Bare IDs are global, and `path=id;id` pins tests for one file. */
+internal fun parseTestsOverride(raw: String?): Pair<List<String>, Map<String, List<String>>> {
+    if (raw.isNullOrBlank()) return emptyList<String>() to emptyMap()
+    val global = mutableListOf<String>()
+    val perFile = linkedMapOf<String, MutableList<String>>()
+    for (segment in raw.splitOutsideIdSegments(',').map(String::trim).filter(String::isNotEmpty)) {
+        val parts = segment.splitOutsideIdSegments('=', limit = 2)
+        if (parts.size == 2 && parts[0].isNotEmpty()) {
+            perFile.getOrPut(parts[0].trim()) { mutableListOf() }
+                .addAll(parts[1].splitOutsideIdSegments(';').map(String::trim).filter(String::isNotEmpty))
+        } else {
+            global += segment
+        }
+    }
+    return global to perFile
+}
+
+private fun String.splitOutsideIdSegments(delimiter: Char, limit: Int = Int.MAX_VALUE): List<String> = buildList {
+    // A real JUnit segment has a type and value. A bracket in a source path is not a segment.
+    val tokens = Regex("""\[[^\[\]:/]+:[^\[\]:/]+\]|${Regex.escape(delimiter.toString())}""")
+    var segmentStart = 0
+    for (token in tokens.findAll(this@splitOutsideIdSegments)) {
+        if (token.value.length != 1) continue
+        add(substring(segmentStart, token.range.first))
+        segmentStart = token.range.first + 1
+        if (size == limit - 1) break
+    }
+    add(substring(segmentStart))
 }
